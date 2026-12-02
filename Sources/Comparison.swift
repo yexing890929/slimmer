@@ -35,11 +35,14 @@ struct ComparisonView: View {
                     zoom = 1
                     offset = .zero
                 }
-                .monospacedDigit().help("重置缩放")
+                .monospacedDigit()
+                .accessibilityHint("重置缩放")
+                .hoverTooltip("重置缩放")
             }
         }
         .padding(22)
         .frame(minWidth: 740, idealWidth: 900, minHeight: 420, idealHeight: 570)
+        .tooltipLayer()
         .onChange(of: zoom) { _, value in if value == 1 { offset = .zero } }
         .task {
             guard let output = row.output else { return }

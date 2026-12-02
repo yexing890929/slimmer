@@ -1,0 +1,59 @@
+import SwiftUI
+
+struct WorkspaceControlStyle: ButtonStyle {
+    enum Kind { case header, toolbar, editor, action }
+
+    let kind: Kind
+    @Environment(\.isEnabled) private var enabled
+
+    init(_ kind: Kind) { self.kind = kind }
+
+    func makeBody(configuration: Configuration) -> some View {
+        Surface(kind: kind, enabled: enabled, pressed: configuration.isPressed, label: configuration.label)
+    }
+
+    private struct Surface<Label: View>: View {
+        let kind: Kind
+        let enabled: Bool
+        let pressed: Bool
+        let label: Label
+        @State private var hovering = false
+
+        private var interactionFill: Color {
+            if enabled && pressed { return Palette.controlPressed }
+            if enabled && hovering { return Palette.canvas }
+            return .clear
+        }
+
+        var body: some View {
+            label
+                .background { surface }
+                .contentShape(Rectangle())
+                .opacity(enabled || kind == .editor ? 1 : 0.5)
+                .onHover { hovering = $0 }
+        }
+
+        @ViewBuilder
+        private var surface: some View {
+            let shape = Capsule()
+            switch kind {
+            case .header:
+                shape.fill(.white)
+                    .overlay { shape.fill(interactionFill).padding(4) }
+            case .toolbar:
+                shape.fill(.white)
+                    .shadow(color: Palette.primary.opacity(0.08), radius: 6, y: 2)
+                    .overlay { shape.fill(interactionFill).padding(4) }
+                    .overlay { shape.strokeBorder(Palette.resultsControlBorder, lineWidth: 0.5) }
+            case .editor:
+                shape.fill(interactionFill)
+            case .action:
+                shape.fill(Palette.primary)
+                    .shadow(color: Palette.primary.opacity(0.08), radius: 6, y: 2)
+                    .overlay {
+                        shape.fill(.white.opacity(enabled ? (pressed ? 0.20 : (hovering ? 0.10 : 0)) : 0))
+                    }
+            }
+        }
+    }
+}

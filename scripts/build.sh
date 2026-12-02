@@ -30,6 +30,7 @@ if [[ "${SLIMMER_NESTED_SANDBOX:-0}" == 1 ]]; then
 fi
 swiftc "${compiler_options[@]}" -O -module-cache-path "$build/module-cache" -target "$(uname -m)-apple-macos14.0" -I "$native/src" -import-objc-header Sources/WebPBridge.h Sources/*.swift "$native/src/.libs/libwebp.a" "$native/sharpyuv/.libs/libsharpyuv.a" "$jpeg/SlimmerJPEG.o" "$jpeg/.libs/libjpeg.a" -o "$app/Contents/MacOS/Slimmer"
 mkdir -p "$app/Contents/Resources"
+cp -R Resources/Interface "$app/Contents/Resources/"
 cp "$native/COPYING" "$app/Contents/Resources/libwebp-LICENSE"
 cp "$native/PATENTS" "$app/Contents/Resources/libwebp-PATENTS"
 cp Resources/Bloub-LICENSE "$app/Contents/Resources/"

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -45,6 +46,7 @@ struct Output: Sendable {
     let originalSize: Int
     let resultSize: Int
     let pngMethod: PNGMethod?
+    var alreadyCompressed = false
     var file: URL { compressed ?? original }
 }
 
@@ -99,14 +101,15 @@ enum Compression {
     }
 
     static func process(_ input: Input, preset: Preset, cache: URL,
-                        tools: Bundle = .main) throws -> Output {
+                        tools: Bundle = .main, previous: Output? = nil,
+                        knownResults: Set<Data> = []) throws -> Output {
         try Task.checkCancellation()
         if let issue = input.issue { throw FileIssue(issue) }
         let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw FileIssue("源文件已不可用")
         }
-        let bytes = try Data(contentsOf: input.url)
+        let bytes = try Data(contentsOf: previous?.file ?? input.url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String? else {
             throw FileIssue("无法读取图片，文件可能已损坏")
@@ -130,9 +133,13 @@ enum Compression {
             throw FileIssue("图片不完整，或超过 4000 万像素")
         }
         let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let alreadyCompressed = previous == nil && !knownResults.isEmpty &&
+            knownResults.contains(Data(SHA256.hash(data: bytes)))
         let encoded: Data
         var pngMethod: PNGMethod?
-        if isGIF {
+        if alreadyCompressed {
+            encoded = bytes
+        } else if isGIF {
             encoded = try gif(bytes, encoder: tools.url(forAuxiliaryExecutable: "gifsicle"), preset: preset)
         } else if identifier == UTType.webP.identifier {
             // Keep the original bytes when re-encoding would discard display orientation.
@@ -145,17 +152,23 @@ enum Compression {
             pngMethod = result.method
         }
         try Task.checkCancellation()
+        let smaller = encoded.count < bytes.count
+        if let previous, !smaller { return previous }
         let folder = cache.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
             let original = folder.appendingPathComponent("original")
-            try bytes.write(to: original)
+            if let previous {
+                try FileManager.default.copyItem(at: previous.original, to: original)
+            } else {
+                try bytes.write(to: original)
+            }
             let compressed = folder.appendingPathComponent("compressed")
-            let smaller = encoded.count < bytes.count
             if smaller { try encoded.write(to: compressed) }
             return Output(original: original, compressed: smaller ? compressed : nil,
-                          originalSize: bytes.count, resultSize: smaller ? encoded.count : bytes.count,
-                          pngMethod: pngMethod)
+                          originalSize: previous?.originalSize ?? bytes.count,
+                          resultSize: smaller ? encoded.count : bytes.count,
+                          pngMethod: pngMethod, alreadyCompressed: alreadyCompressed)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
@@ -333,5 +346,34 @@ enum Compression {
                 index += 1
             }
         }
+    }
+
+    // Only replace the source whose bytes were used to produce this result.
+    static func overwrite(_ input: Input, output: Output, replacing previous: Output? = nil) throws -> Bool {
+        guard let compressed = output.compressed else { return false }
+        return try replaceSource(input, expected: previous?.file ?? output.original, with: compressed)
+    }
+
+    static func restore(_ input: Input, from output: Output) throws {
+        try replaceSource(input, expected: output.file, with: output.original)
+    }
+
+    @discardableResult
+    private static func replaceSource(_ input: Input, expected: URL, with replacement: URL) throws -> Bool {
+        let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw FileIssue("源文件已不可用")
+        }
+        let current = try Data(contentsOf: input.url)
+        let result = try Data(contentsOf: replacement)
+        if current == result { return false }
+        guard current == (try Data(contentsOf: expected)) else {
+            throw FileIssue("源文件自压缩后已修改，请重新导入")
+        }
+        guard FileManager.default.isWritableFile(atPath: input.url.path) else {
+            throw FileIssue("源文件不可写")
+        }
+        try result.write(to: input.url, options: .atomic)
+        return true
     }
 }
