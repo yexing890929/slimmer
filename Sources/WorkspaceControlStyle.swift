@@ -4,18 +4,25 @@ struct WorkspaceControlStyle: ButtonStyle {
     enum Kind { case header, toolbar, editor, action }
 
     let kind: Kind
+    let dimsWhenDisabled: Bool
     @Environment(\.isEnabled) private var enabled
 
-    init(_ kind: Kind) { self.kind = kind }
+    init(_ kind: Kind, dimsWhenDisabled: Bool = true) {
+        self.kind = kind
+        self.dimsWhenDisabled = dimsWhenDisabled
+    }
 
     func makeBody(configuration: Configuration) -> some View {
-        Surface(kind: kind, enabled: enabled, pressed: configuration.isPressed, label: configuration.label)
+        Surface(kind: kind, enabled: enabled, pressed: configuration.isPressed,
+                opacity: enabled || kind == .editor || !dimsWhenDisabled ? 1 : 0.5,
+                label: configuration.label)
     }
 
     private struct Surface<Label: View>: View {
         let kind: Kind
         let enabled: Bool
         let pressed: Bool
+        let opacity: Double
         let label: Label
         @State private var hovering = false
 
@@ -29,7 +36,7 @@ struct WorkspaceControlStyle: ButtonStyle {
             label
                 .background { surface }
                 .contentShape(Rectangle())
-                .opacity(enabled || kind == .editor ? 1 : 0.5)
+                .opacity(opacity)
                 .onHover { hovering = $0 }
         }
 

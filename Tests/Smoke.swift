@@ -172,10 +172,12 @@ enum Smoke {
             }
             try Compression.export(input, output: output, to: export)
             if input.url.lastPathComponent == "same.jpg", input.folders.count == 3 {
-                try Compression.export(input, output: output, to: export)
-                try Compression.export(input, output: output, to: export)
+                let second = try Compression.export(input, output: output, to: export)
+                let third = try Compression.export(input, output: output, to: export)
                 let collision = export.appendingPathComponent("素材/界面/图标/same (3).jpg")
                 try require(fm.fileExists(atPath: collision.path), "non-overwriting collision handling")
+                try require(second.lastPathComponent == "same (2).jpg" && third.path == collision.path,
+                            "export returns the actual collision-resolved destination")
             }
             let after = try Data(contentsOf: input.url)
             try require(before == after, "original changed")

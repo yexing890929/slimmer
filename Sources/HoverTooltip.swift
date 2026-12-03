@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 extension View {
-    func hoverTooltip(_ text: String) -> some View {
+    func hoverTooltip(_ text: String?) -> some View {
         modifier(HoverTooltip(text: text))
     }
 
@@ -21,14 +21,15 @@ extension View {
 }
 
 private struct HoverTooltip: ViewModifier {
-    let text: String
+    let text: String?
     @State private var hoverID: UUID?
 
     func body(content: Content) -> some View {
         content
             .onHover { hoverID = $0 ? UUID() : nil }
             .anchorPreference(key: TooltipPreference.self, value: .bounds) { bounds in
-                hoverID.map { TooltipTarget(id: $0, text: text, bounds: bounds) }
+                guard let hoverID, let text else { return nil }
+                return TooltipTarget(id: hoverID, text: text, bounds: bounds)
             }
     }
 }
@@ -118,7 +119,7 @@ private struct TooltipBubble: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !above { arrow.rotationEffect(.degrees(180)) }
+            if !above { arrow }
             Text(verbatim: text)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white)
@@ -146,6 +147,7 @@ private struct TooltipBubble: View {
         }
         .fill(Palette.tooltipBackground)
         .frame(width: 12, height: 6)
+        .scaleEffect(x: 1, y: above ? 1 : -1)
         .offset(x: arrowOffset)
     }
 }

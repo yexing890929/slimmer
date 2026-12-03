@@ -28,8 +28,14 @@ enum Preset: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct FileIssue: LocalizedError {
+    static let unreadableImage = FileIssue("无法读取图片，文件可能已损坏")
+
     let message: String
-    init(_ message: String) { self.message = message }
+    let unsupportedFormat: Bool
+    init(_ message: String, unsupportedFormat: Bool = false) {
+        self.message = message
+        self.unsupportedFormat = unsupportedFormat
+    }
     var errorDescription: String? { message }
 }
 
@@ -112,16 +118,18 @@ enum Compression {
         let bytes = try Data(contentsOf: previous?.file ?? input.url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String? else {
-            throw FileIssue("无法读取图片，文件可能已损坏")
+            let expectedImage = ["jpg", "jpeg", "jpe", "png", "webp", "gif"].contains(input.url.pathExtension.lowercased())
+            throw expectedImage ? FileIssue.unreadableImage
+                : FileIssue("仅支持 JPEG、PNG、静态 WebP 和 GIF", unsupportedFormat: true)
         }
         guard [UTType.jpeg.identifier, UTType.png.identifier, UTType.webP.identifier, UTType.gif.identifier].contains(identifier) else {
-            throw FileIssue("仅支持 JPEG、PNG、静态 WebP 和 GIF")
+            throw FileIssue("仅支持 JPEG、PNG、静态 WebP 和 GIF", unsupportedFormat: true)
         }
         let isGIF = identifier == UTType.gif.identifier
         let animatedWebP = identifier == UTType.webP.identifier && bytes.count >= 30 &&
             bytes[12..<16].elementsEqual("VP8X".utf8) && (bytes[20] & 0x02) != 0
         guard !animatedWebP, isGIF || CGImageSourceGetCount(source) == 1 else {
-            throw FileIssue("动图压缩目前仅支持 GIF")
+            throw FileIssue("动图压缩目前仅支持 GIF", unsupportedFormat: true)
         }
         guard CGImageSourceGetStatus(source) == .statusComplete,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -318,7 +326,8 @@ enum Compression {
         ] as CFDictionary)
     }
 
-    static func export(_ input: Input, output: Output, to root: URL) throws {
+    @discardableResult
+    static func export(_ input: Input, output: Output, to root: URL) throws -> URL {
         let fm = FileManager.default
         var directory = root.resolvingSymlinksInPath()
         for folder in input.folders {
@@ -340,7 +349,7 @@ enum Compression {
             let candidate = directory.appendingPathComponent(ext.isEmpty ? stem : "\(stem).\(ext)")
             do {
                 try fm.moveItem(at: temp, to: candidate)
-                return
+                return candidate
             } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
                 error.code == NSFileWriteFileExistsError {
                 index += 1

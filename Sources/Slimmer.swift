@@ -21,15 +21,36 @@ enum Stage: Equatable {
 }
 
 struct Row: Identifiable {
+    struct Completion {
+        let date: Date
+        let inputSize: Int
+    }
+
     let input: Input
     var id: URL { input.id }
     var stage = Stage.queued
     var output: Output?
     var applied: Output?
     var sourceSize: Int?
-    var finishedAt: Date?
+    var completion: Completion?
     var thumbnail: CGImage?
-    var exportIssue: String?
+    var writeIssue: String?
+    var exportedURL: URL?
+    var exportFailed = false
+
+    var hasSettled: Bool { stage != .queued && stage != .running }
+
+    var canCompare: Bool { hasSettled && output != nil }
+
+    func revealTarget(in mode: OutputMode) -> (url: URL, title: String)? {
+        guard hasSettled else { return nil }
+        if mode == .copy, let exportedURL { return (exportedURL, "定位导出文件") }
+        if mode == .overwrite {
+            return (input.url, applied == nil ? "定位原文件" : "定位覆盖后的文件")
+        }
+        if stage == .skipped || stage == .restored { return (input.url, "定位原文件") }
+        return nil
+    }
 
     var canRecompress: Bool {
         guard stage != .unchanged, let output else { return false }
@@ -40,6 +61,11 @@ struct Row: Identifiable {
 enum OutputMode: String, CaseIterable, Sendable {
     case copy = "保留原图"
     case overwrite = "原地覆盖"
+}
+
+struct ResultListAppend: Equatable, Sendable {
+    let firstRowID: URL
+    let firstRowIndex: Int
 }
 
 private func inBackground<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
@@ -54,6 +80,7 @@ private func inBackground<T: Sendable>(_ work: @escaping @Sendable () throws -> 
 @MainActor
 final class Workspace: ObservableObject {
     @Published private(set) var rows: [Row] = []
+    @Published private(set) var pendingAppendScroll: ResultListAppend?
     @Published private(set) var showingResults = false
     @Published var selection: Set<URL> = []
     @Published var preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .balanced {
@@ -66,8 +93,12 @@ final class Workspace: ObservableObject {
     @Published var progress = ""
     @Published var exporting = false
     @Published var notice = ""
+    @Published private(set) var workspaceNotice: WorkspaceNotice?
     @Published var showingExportReport = false
+    @Published private(set) var exportFailures: [ExportFailure] = []
+    var exportFailureTitle: String { "\(exportFailures.count) 张导出失败" }
     @Published private var clearingBatch = false
+    @Published private var restoring = false
     private var task: Task<Void, Never>?
     private let cache = FileManager.default.temporaryDirectory.appendingPathComponent("Slimmer-" + UUID().uuidString)
     private var known: Set<URL> = []
@@ -80,6 +111,7 @@ final class Workspace: ObservableObject {
         rows.filter { $0.output != nil && (selection.isEmpty || selection.contains($0.id)) }
     }
     var busy: Bool { activity != nil || exporting || clearingBatch }
+    var canInspectResults: Bool { !clearingBatch && !restoring }
     var canReturn: Bool { !clearingBatch && (!busy || task != nil) }
     var canRestore: Bool {
         !busy && rows.contains { selection.contains($0.id) && ($0.applied != nil || $0.output?.compressed != nil) }
@@ -143,6 +175,7 @@ final class Workspace: ObservableObject {
     private func importFiles(_ resolveURLs: @escaping () async -> [URL]) {
         guard !busy else { return }
         notice = ""
+        workspaceNotice = nil
         progress = ""
         activity = "正在扫描文件"
         task = Task {
@@ -150,7 +183,10 @@ final class Workspace: ObservableObject {
             do {
                 let urls = await resolveURLs()
                 try Task.checkCancellation()
-                guard !urls.isEmpty else { throw FileIssue("无法读取拖入的文件") }
+                guard !urls.isEmpty else {
+                    workspaceNotice = WorkspaceNotice(tone: .warning, title: "无有效文件", detail: "无法读取拖入的文件。")
+                    return
+                }
                 let inputs = try await inBackground {
                     try Compression.discover(urls).map { input in
                         let size = try? input.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
@@ -165,15 +201,21 @@ final class Workspace: ObservableObject {
                 }
                 rows.append(contentsOf: additions)
                 showingResults = !rows.isEmpty
+                if start > 0, let first = additions.first {
+                    pendingAppendScroll = ResultListAppend(firstRowID: first.id, firstRowIndex: start)
+                }
+                let duplicates = inputs.count - additions.count
                 guard rows.count > start else {
-                    notice = "没有新的文件可添加"
+                    workspaceNotice = CompressionBatchSummary(duplicates: duplicates).notice()
                     return
                 }
-                await process(Array(start..<rows.count))
+                await process(Array(start..<rows.count), duplicates: duplicates)
             } catch is CancellationError {
-                notice = "已取消导入"
+                if !clearingBatch {
+                    workspaceNotice = WorkspaceNotice(tone: .warning, title: "压缩已取消", detail: "已取消导入。")
+                }
             } catch {
-                notice = error.localizedDescription
+                workspaceNotice = WorkspaceNotice(tone: .failure, title: "压缩失败", detail: error.localizedDescription)
             }
         }
     }
@@ -184,21 +226,27 @@ final class Workspace: ObservableObject {
             selection.contains(rows[$0].id) && rows[$0].canRecompress
         }
         notice = ""
+        workspaceNotice = nil
         progress = ""
         activity = "正在压缩"
+        for index in indices where rows[index].exportFailed {
+            rows[index].exportFailed = false
+        }
         task = Task {
             defer { activity = nil; task = nil }
             await process(indices, recompressing: true)
         }
     }
 
-    private func process(_ indices: [Int], recompressing: Bool = false) async {
+    private func process(_ indices: [Int], recompressing: Bool = false, duplicates: Int = 0) async {
         activity = "正在压缩"
         let preset = self.preset
         let mode = outputMode
         let cache = self.cache
         var fingerprints = Set(knownResults[preset.rawValue, default: []])
         var newFingerprints: [Data] = []
+        var pendingResults: [Task<Void, Never>] = []
+        var summary = CompressionBatchSummary(duplicates: duplicates)
         defer {
             if !newFingerprints.isEmpty {
                 knownResults[preset.rawValue] = Array((knownResults[preset.rawValue, default: []] + newFingerprints).suffix(4_096))
@@ -209,12 +257,14 @@ final class Workspace: ObservableObject {
         for (position, index) in indices.enumerated() {
             if Task.isCancelled {
                 if rows[index].output == nil { rows[index].stage = .cancelled }
+                summary.unfinished += 1
                 continue
             }
             defer { progress = "\(position + 1)/\(indices.count)" }
             let previous = rows[index]
+            let loadingDeadline = ContinuousClock.now + .milliseconds(500)
             rows[index].stage = .running
-            rows[index].finishedAt = nil
+            rows[index].completion = nil
             if previous.thumbnail == nil, previous.input.issue == nil {
                 rows[index].thumbnail = try? await inBackground {
                     Compression.preview(previous.input.url, maxPixels: 96)
@@ -235,6 +285,7 @@ final class Workspace: ObservableObject {
                 try Task.checkCancellation()
                 if let priorResult, output.file == priorResult.file {
                     rows[index].stage = .unchanged
+                    summary.minimum += 1
                     continue
                 }
                 var applied = previous.applied
@@ -259,32 +310,71 @@ final class Workspace: ObservableObject {
                    fingerprints.insert(digest).inserted {
                     newFingerprints.append(digest)
                 }
-                rows[index].output = result
-                rows[index].applied = applied
-                rows[index].exportIssue = writeIssue
+                let stage: Stage
                 if let writeIssue {
-                    rows[index].stage = .failed("覆盖失败：\(writeIssue)")
+                    stage = .failed("覆盖失败：\(writeIssue)")
+                    summary.failed += 1
                 } else if result.alreadyCompressed {
-                    rows[index].stage = .skipped
+                    stage = .skipped
+                    summary.skipped += 1
                 } else if result.compressed != nil {
-                    rows[index].stage = .ready
-                    rows[index].finishedAt = Date()
+                    stage = .ready
+                    summary.recordSuccess(inputSize: priorResult?.resultSize ?? result.originalSize, resultSize: result.resultSize)
                 } else {
-                    rows[index].stage = .unchanged
+                    stage = .unchanged
+                    summary.minimum += 1
                 }
-                removeCache(for: [previous.output, previous.applied, output], keeping: [result, applied])
+                let publish = { @MainActor [self, applied, writeIssue] in
+                    var row = rows[index]
+                    if row.output?.file != result.file { row.exportedURL = nil }
+                    row.output = result
+                    row.applied = applied
+                    row.writeIssue = writeIssue
+                    row.stage = stage
+                    if stage == .ready {
+                        row.completion = Row.Completion(date: Date(), inputSize: priorResult?.resultSize ?? result.originalSize)
+                    }
+                    rows[index] = row
+                    removeCache(for: [previous.output, previous.applied, output], keeping: [result, applied])
+                }
+                if stage == .ready, ContinuousClock.now < loadingDeadline {
+                    // Publish the finished row later while the batch processes the next file.
+                    pendingResults.append(Task {
+                        try? await Task.sleep(until: loadingDeadline, clock: .continuous)
+                        publish()
+                    })
+                } else {
+                    publish()
+                }
             } catch is CancellationError {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
                 rows[index].stage = previous.output == nil ? .cancelled : previous.stage
+                summary.unfinished += 1
             } catch {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
                 rows[index].stage = .failed(error.localizedDescription)
+                if (error as? FileIssue)?.unsupportedFormat == true {
+                    summary.unsupported += 1
+                } else {
+                    summary.failed += 1
+                }
             }
         }
-        if Task.isCancelled { notice = "已取消，已完成的结果仍可使用" }
+        for result in pendingResults { await result.value }
+        if !clearingBatch { workspaceNotice = summary.notice(cancelled: Task.isCancelled) }
     }
 
     func cancel() { task?.cancel() }
+
+    func consumeAppendScroll(_ append: ResultListAppend) -> Bool {
+        guard pendingAppendScroll == append else { return false }
+        pendingAppendScroll = nil
+        return true
+    }
+
+    func dismissWorkspaceNotice(_ id: UUID) {
+        if workspaceNotice?.id == id { workspaceNotice = nil }
+    }
 
     func returnToStart() {
         guard canReturn else { return }
@@ -302,18 +392,22 @@ final class Workspace: ObservableObject {
     }
 
     private func clearBatch() {
+        pendingAppendScroll = nil
         rows.removeAll()
         known.removeAll()
         clearSelection()
         progress = ""
         notice = ""
+        workspaceNotice = nil
         showingExportReport = false
+        exportFailures = []
         showingResults = false
         try? FileManager.default.removeItem(at: cache)
     }
 
     func removeSelection() {
         guard canRemove else { return }
+        pendingAppendScroll = nil
         for row in rows where selection.contains(row.id) {
             known.remove(sourceKey(row.input))
             removeCache(for: [row.output, row.applied])
@@ -326,14 +420,17 @@ final class Workspace: ObservableObject {
     func restoreSelection() {
         guard canRestore else { return }
         let indices = rows.indices.filter { selection.contains(rows[$0].id) }
+        restoring = true
         activity = "正在恢复"
         progress = ""
         notice = ""
         Task {
-            defer { activity = nil }
+            defer { restoring = false; activity = nil }
             for index in indices {
+                guard let original = rows[index].applied ?? rows[index].output,
+                      original.compressed != nil else { continue }
+                if rows[index].exportFailed { rows[index].exportFailed = false }
                 let row = rows[index]
-                guard let original = row.applied ?? row.output, original.compressed != nil else { continue }
                 do {
                     if let applied = row.applied {
                         try await inBackground { try Compression.restore(row.input, from: applied) }
@@ -341,15 +438,20 @@ final class Workspace: ObservableObject {
                     let uncompressed = Output(original: original.original, compressed: nil,
                                               originalSize: original.originalSize, resultSize: original.originalSize,
                                               pngMethod: nil)
-                    rows[index].output = uncompressed
-                    rows[index].applied = nil
-                    rows[index].stage = .restored
-                    rows[index].finishedAt = nil
-                    rows[index].exportIssue = nil
                     removeCache(for: [row.output, row.applied], keeping: [uncompressed])
                     if let compressed = original.compressed { try? FileManager.default.removeItem(at: compressed) }
+                    let previousSize = row.output?.resultSize ?? original.resultSize
+                    var restored = row
+                    restored.output = uncompressed
+                    restored.applied = nil
+                    restored.stage = .restored
+                    restored.completion = previousSize < uncompressed.resultSize
+                        ? Row.Completion(date: Date(), inputSize: previousSize) : nil
+                    restored.writeIssue = nil
+                    restored.exportedURL = nil
+                    rows[index] = restored
                 } catch {
-                    rows[index].exportIssue = "恢复失败：\(error.localizedDescription)"
+                    rows[index].writeIssue = "恢复失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -366,6 +468,16 @@ final class Workspace: ObservableObject {
         }
     }
 
+    func reveal(_ id: URL) {
+        guard canInspectResults, let row = rows.first(where: { $0.id == id }),
+              let target = row.revealTarget(in: outputMode) else { return }
+        guard (try? target.url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+            notice = "文件已移动或删除"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([target.url])
+    }
+
     func export() {
         guard outputMode == .copy, !busy, !targets.isEmpty else { return }
         let work = targets
@@ -376,27 +488,69 @@ final class Workspace: ObservableObject {
         panel.prompt = "导出到此处"
         panel.directoryURL = UserDefaults.standard.url(forKey: "exportDirectory")
         guard panel.runModal() == .OK, let directory = panel.url else { return }
+        workspaceNotice = nil
         UserDefaults.standard.set(directory, forKey: "exportDirectory")
         exporting = true
         notice = ""
         Task {
             var succeeded = 0
-            var failed = 0
+            var failures: [ExportFailure] = []
             for row in work {
                 guard let output = row.output, let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
                 do {
-                    try await inBackground { try Compression.export(row.input, output: output, to: directory) }
-                    rows[index].exportIssue = nil
+                    let destination = try await inBackground {
+                        try Compression.export(row.input, output: output, to: directory)
+                    }
+                    rows[index].exportedURL = destination
+                    rows[index].exportFailed = false
                     succeeded += 1
                 } catch {
-                    rows[index].exportIssue = error.localizedDescription
-                    failed += 1
+                    rows[index].exportFailed = true
+                    failures.append(ExportFailure(file: row.input.url, reason: exportFailureReason(error)))
                 }
             }
-            notice = "已导出 \(succeeded) 张" + (failed == 0 ? "" : "，\(failed) 张导出失败")
-            showingExportReport = failed > 0
+            exportFailures = failures
+            switch (succeeded, failures.isEmpty) {
+            case (0, true):
+                break
+            case (0, false):
+                workspaceNotice = WorkspaceNotice(tone: .failure, title: exportFailureTitle, detail: nil)
+            case (_, true):
+                workspaceNotice = WorkspaceNotice(tone: .success, title: "导出成功，已导出 \(succeeded) 张", detail: nil)
+            case (_, false):
+                workspaceNotice = WorkspaceNotice(tone: .success,
+                                                  title: "部分导出成功，已导出 \(succeeded) 张，\(exportFailureTitle)",
+                                                  detail: nil)
+            }
+            showingExportReport = !failures.isEmpty
             exporting = false
         }
+    }
+
+    private func exportFailureReason(_ error: Error) -> String {
+        if let issue = error as? FileIssue { return issue.message }
+        let failure = error as NSError
+        if failure.domain == NSCocoaErrorDomain {
+            switch failure.code {
+            case NSFileWriteNoPermissionError:
+                return "没有权限写入所选文件夹。"
+            case NSFileReadNoPermissionError:
+                return "没有权限读取待导出的文件。"
+            case NSFileWriteVolumeReadOnlyError:
+                return "目标磁盘为只读，无法写入。"
+            case NSFileWriteOutOfSpaceError:
+                return "目标磁盘空间不足。"
+            case NSFileReadNoSuchFileError:
+                return "找不到待导出的文件。"
+            case NSFileNoSuchFileError:
+                return "导出所需的文件或文件夹已不存在。"
+            case NSFileWriteInvalidFileNameError:
+                return "目标位置不支持此文件名。"
+            default:
+                break
+            }
+        }
+        return "无法将文件写入所选位置（错误代码 \(failure.code)）。"
     }
 }
 
@@ -464,6 +618,14 @@ struct WorkspaceView: View {
                 location: $dropLocation, size: geometry.size,
                 canDrop: { !workspace.busy }, accept: workspace.add
             ))
+            .overlay(alignment: .bottom) {
+                if let notice = workspace.workspaceNotice {
+                    WorkspaceNoticePresentation(notice: notice, dismiss: workspace.dismissWorkspaceNotice)
+                        .id(notice.id)
+                        .padding(.bottom, 20)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .tint(Palette.primary)
@@ -490,23 +652,9 @@ struct WorkspaceView: View {
                 .presentationBackground(Palette.canvas)
         }
         .sheet(isPresented: $workspace.showingExportReport) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(workspace.notice).font(.headline)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(workspace.rows.filter { $0.exportIssue != nil }) { row in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.input.url.lastPathComponent).fontWeight(.medium)
-                                Text(row.exportIssue ?? "").foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Button("完成") { workspace.showingExportReport = false }.keyboardShortcut(.defaultAction)
+            ExportFailureReport(title: workspace.exportFailureTitle, failures: workspace.exportFailures) {
+                workspace.showingExportReport = false
             }
-            .padding(24).frame(width: 460, height: 320)
-            .presentationBackground(Palette.canvas)
         }
     }
 

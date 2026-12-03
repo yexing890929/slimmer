@@ -2,11 +2,18 @@ import AppKit
 import SwiftUI
 
 private enum ResultIcon: String, CaseIterable {
-    case back, restore, refresh, delete, add, success, skip, minimum, down
+    case back, restore, refresh, delete, add, loading, success, skip, minimum, restored, cancelled, failed, placeholder, down, compare, reveal
+
+    private var fileExtension: String {
+        switch self {
+        case .delete, .loading, .success, .skip, .minimum, .restored, .reveal: "png"
+        default: "svg"
+        }
+    }
 
     private static let images = Dictionary(uniqueKeysWithValues: allCases.compactMap { icon -> (Self, NSImage)? in
         guard let url = Bundle.main.url(forResource: "Results" + icon.rawValue.capitalized,
-                                        withExtension: icon == .delete ? "png" : "svg", subdirectory: "Interface"),
+                                        withExtension: icon.fileExtension, subdirectory: "Interface"),
               let image = NSImage(contentsOf: url) else { return nil }
         return (icon, image)
     })
@@ -28,38 +35,25 @@ private enum ResultIcon: String, CaseIterable {
 struct CompressionResults: View {
     @ObservedObject var workspace: Workspace
     let compare: (Row) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    fileprivate static let rowHeight: CGFloat = 56
     private let rowSpacing: CGFloat = 6
+    private let listTopInset: CGFloat = 32
     private let toolbarInset: CGFloat = 20
     private let toolbarHeight: CGFloat = 44
     private let listBottomClearance: CGFloat = 12
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: rowSpacing) {
-                ForEach(workspace.rows) { row in
-                    CompressionResultRow(row: row, selected: workspace.selection.contains(row.id)) { modifiers in
-                        workspace.select(row.id, modifiers: modifiers)
-                    } compare: {
-                        if !workspace.busy, row.output != nil { compare(row) }
-                    }
-                }
-                // Keep the last row reachable above the floating toolbar.
-                Color.clear.frame(height: toolbarInset + toolbarHeight + listBottomClearance - rowSpacing)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: workspace.clearSelection)
-                    .accessibilityHidden(true)
-            }
-            .padding(.leading, 9)
-            .padding(.trailing, 12)
-            .padding(.top, 32)
+        ScrollViewReader { proxy in
+            resultsList(proxy: proxy)
         }
         .background {
             Color.clear.contentShape(Rectangle()).onTapGesture(perform: workspace.clearSelection)
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
-                if workspace.exporting || !workspace.notice.isEmpty {
-                    Text(workspace.exporting ? "正在导出" : workspace.notice)
+                if !workspace.notice.isEmpty {
+                    Text(workspace.notice)
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 5)
@@ -75,8 +69,65 @@ struct CompressionResults: View {
         .tooltipLayer()
     }
 
+    private struct AppendVisibility: Equatable, Sendable {
+        let append: ResultListAppend
+        let fullyVisible: Bool
+    }
+
+    private func resultsList(proxy: ScrollViewProxy) -> some View {
+        let append = workspace.pendingAppendScroll
+        let rowHeight = Self.rowHeight
+        let rowStride = rowHeight + rowSpacing
+        let topInset = listTopInset
+        let toolbarClearance = toolbarInset + toolbarHeight + listBottomClearance
+
+        return ScrollView {
+            LazyVStack(spacing: rowSpacing) {
+                ForEach(workspace.rows) { row in
+                    CompressionResultRow(
+                        row: row, selected: workspace.selection.contains(row.id), outputMode: workspace.outputMode,
+                        canInspect: workspace.canInspectResults,
+                        select: { workspace.select(row.id, modifiers: $0) },
+                        compare: { compare(row) }, reveal: { workspace.reveal(row.id) }
+                    )
+                    .id(row.id)
+                }
+                // Keep the last row reachable above the floating toolbar.
+                Color.clear.frame(height: toolbarClearance - rowSpacing)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: workspace.clearSelection)
+                    .accessibilityHidden(true)
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 12)
+            .padding(.top, topInset)
+            .onGeometryChange(for: AppendVisibility?.self) { geometry in
+                guard let append, let viewport = geometry.bounds(of: .scrollView(axis: .vertical)),
+                      viewport.height > 0 else { return nil }
+                // Every row has a fixed height, including rows the lazy stack has yet to display.
+                let top = topInset + CGFloat(append.firstRowIndex) * rowStride
+                let bottom = top + rowHeight
+                guard geometry.size.height >= bottom + toolbarClearance - 0.5 else { return nil }
+                let fullyVisible = top >= viewport.minY - 0.5
+                    && bottom <= viewport.maxY + 0.5
+                return AppendVisibility(append: append, fullyVisible: fullyVisible)
+            } action: { visibility in
+                guard let visibility, workspace.consumeAppendScroll(visibility.append),
+                      !visibility.fullyVisible else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                    proxy.scrollTo(visibility.append.firstRowID, anchor: .top)
+                }
+            }
+        }
+    }
+
     private var toolbar: some View {
         let canExport = !workspace.busy && !workspace.targets.isEmpty
+        let exportTitle = if workspace.exporting {
+            "正在导出"
+        } else {
+            workspace.selection.isEmpty ? "导出全部" : "导出所选"
+        }
         return HStack {
             Button(action: workspace.returnToStart) {
                 ResultIcon.back.view(tint: Palette.primary)
@@ -92,7 +143,7 @@ struct CompressionResults: View {
 
             if workspace.outputMode == .copy {
                 Button(action: workspace.export) {
-                    Text(workspace.selection.isEmpty ? "导出全部" : "导出所选")
+                    Text(exportTitle)
                         .font(.custom("PingFangSC-Medium", size: 14))
                         .foregroundStyle(.white)
                         .frame(width: 128, height: toolbarHeight)
@@ -105,10 +156,10 @@ struct CompressionResults: View {
             HStack(spacing: 8) {
                 editor
                 Button(action: workspace.chooseFiles) {
-                    ResultIcon.add.view(tint: Palette.primary)
+                    ResultIcon.add.view(tint: workspace.busy ? Palette.tertiary : Palette.primary)
                         .frame(width: toolbarHeight, height: toolbarHeight)
                 }
-                .buttonStyle(WorkspaceControlStyle(.toolbar))
+                .buttonStyle(WorkspaceControlStyle(.toolbar, dimsWhenDisabled: false))
                 .disabled(workspace.busy)
                 .accessibilityLabel("添加文件")
                 .hoverTooltip("添加文件")
@@ -144,11 +195,12 @@ private struct ResultEditButton: View {
     let enabled: Bool
     let action: () -> Void
     var tooltip: String? = nil
+    var size: CGFloat = 36
 
     var body: some View {
         Button(action: action) {
             icon.view(tint: enabled ? Palette.primary : Palette.tertiary)
-                .frame(width: 36, height: 36)
+                .frame(width: size, height: size)
         }
         .buttonStyle(WorkspaceControlStyle(.editor))
         .disabled(!enabled)
@@ -162,17 +214,52 @@ private struct ResultEditButton: View {
 private struct CompressionResultRow: View {
     let row: Row
     let selected: Bool
+    let outputMode: OutputMode
+    let canInspect: Bool
     let select: (NSEvent.ModifierFlags) -> Void
     let compare: () -> Void
+    let reveal: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     @State private var showCompletion = false
+    @State private var settledSizeAt: Date?
+    private let sizeTransitionDuration: TimeInterval = 0.48
+    private var canCompare: Bool { canInspect && row.canCompare }
 
     var body: some View {
+        HStack(spacing: 12) {
+            selectionButton
+            rowActions
+        }
+        .padding(.trailing, 12)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 12)
+            shape.fill(hovering && !selected ? Palette.resultsRowHover : .white)
+            if selected {
+                shape.fill(Palette.compressionSuccess.opacity(0.20))
+                shape.strokeBorder(Palette.compressionSuccess.opacity(0.30), lineWidth: 1)
+            } else {
+                shape.fill(Palette.compressionSuccess.opacity(showCompletion ? 0.1 : 0))
+            }
+        }
+        .onHover { hovering = $0 }
+        .task(id: row.completion?.date) {
+            showCompletion = false
+            guard !reduceMotion, row.stage == .ready, let finishedAt = row.completion?.date,
+                  Date().timeIntervalSince(finishedAt) < 0.25 else { return }
+            withAnimation(.easeIn(duration: 0.24)) { showCompletion = true }
+            do {
+                try await Task.sleep(for: .milliseconds(320))
+                withAnimation(.easeOut(duration: 0.70)) { showCompletion = false }
+            } catch {}
+        }
+    }
+
+    private var selectionButton: some View {
         Button {
             let event = NSApp.currentEvent
             if let event, event.type == .leftMouseUp, event.clickCount == 2 {
-                compare()
+                if canCompare { compare() }
             } else {
                 select(event?.modifierFlags ?? NSEvent.modifierFlags)
             }
@@ -186,108 +273,131 @@ private struct CompressionResultRow: View {
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
-                    Text(shownSize.map(resultSize) ?? "—")
+                    sizeReadout
                         .monospacedDigit()
                     status
+                    if row.exportFailed {
+                        Text("导出失败")
+                            .font(.custom("PingFangSC-Medium", size: 14))
+                            .foregroundStyle(Palette.failure)
+                    }
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(Palette.primary)
-            .padding(.horizontal, 20)
-            .frame(height: 56)
+            .padding(.leading, 20)
+            .frame(height: CompressionResults.rowHeight)
             .contentShape(Rectangle())
-            .background {
-                let shape = RoundedRectangle(cornerRadius: 12)
-                shape.fill(hovering && !selected ? Palette.resultsRowHover : .white)
-                if selected {
-                    shape.fill(Palette.compressionSuccess.opacity(0.20))
-                    shape.strokeBorder(Palette.compressionSuccess.opacity(0.30), lineWidth: 1)
-                } else {
-                    shape.fill(Palette.compressionSuccess.opacity(showCompletion ? 0.1 : 0))
-                }
-            }
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(row.output == nil ? "" : "双击对比原图和压缩结果")
+        .accessibilityHint(canCompare ? "双击对比原图和压缩结果" : "")
         .contextMenu {
-            Button("对比原图和结果", action: compare).disabled(row.output == nil)
+            Button("对比原图和结果", action: compare).disabled(!canCompare)
         }
         .hoverTooltip(tooltip)
-        .task(id: row.finishedAt) {
-            showCompletion = false
-            guard !reduceMotion, let finishedAt = row.finishedAt,
-                  Date().timeIntervalSince(finishedAt) < 0.25 else { return }
-            withAnimation(.easeIn(duration: 0.18)) { showCompletion = true }
-            do {
-                try await Task.sleep(for: .milliseconds(240))
-                withAnimation(.easeOut(duration: 0.55)) { showCompletion = false }
-            } catch {}
+    }
+
+    private var rowActions: some View {
+        let target = row.revealTarget(in: outputMode)
+        let revealHint = target?.title ?? (row.hasSettled && row.output != nil ? "导出后可定位" : "暂无可定位的文件")
+        return HStack(spacing: 4) {
+            ResultEditButton(icon: .compare, label: "对比", enabled: canCompare, action: compare,
+                             tooltip: canCompare ? "对比原图和压缩结果" : "暂无可对比的结果", size: 32)
+            ResultEditButton(icon: .reveal, label: "定位", enabled: canInspect && target != nil, action: reveal,
+                             tooltip: revealHint, size: 32)
         }
     }
 
-    private var tooltip: String {
-        if let issue = row.exportIssue { return issue }
+    @ViewBuilder
+    private var sizeReadout: some View {
+        if let bytes = shownSize {
+            if !reduceMotion, let completion = row.completion,
+               settledSizeAt != completion.date,
+               Date().timeIntervalSince(completion.date) < sizeTransitionDuration {
+                TimelineView(.animation) { context in
+                    let elapsed = context.date.timeIntervalSince(completion.date)
+                    let progress = min(1, max(0, elapsed / sizeTransitionDuration))
+                    let eased = 1 - (1 - progress) * (1 - progress)
+                    let displayed = Int((Double(completion.inputSize) + Double(bytes - completion.inputSize) * eased).rounded())
+                    Text(resultSize(displayed))
+                }
+                .accessibilityLabel(resultSize(bytes))
+                .task(id: completion.date) {
+                    let remaining = sizeTransitionDuration - Date().timeIntervalSince(completion.date)
+                    do {
+                        try await Task.sleep(for: .seconds(max(0, remaining)))
+                        settledSizeAt = completion.date
+                    } catch {}
+                }
+            } else {
+                Text(resultSize(bytes))
+            }
+        } else {
+            Text("—")
+        }
+    }
+
+    private var tooltip: String? {
+        if let issue = row.writeIssue { return issue }
         if case let .failed(message) = row.stage { return message }
-        return row.input.url.path
+        return nil
     }
 
     private var thumbnail: some View {
-        ZStack {
-            Palette.menuHover
+        let failedPlaceholder = if case .failed = row.stage { row.thumbnail == nil } else { false }
+        return ZStack {
+            failedPlaceholder ? Palette.canvas : Palette.menuHover
             if let image = row.thumbnail {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
+            } else if failedPlaceholder {
+                ResultIcon.placeholder.view()
             } else {
                 Image(systemName: "photo").foregroundStyle(Palette.tertiary)
             }
         }
         .frame(width: 48, height: 48)
         .clipShape(.rect(cornerRadius: 4))
-        .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.canvas, lineWidth: 0.5) }
+        .overlay {
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(failedPlaceholder ? Palette.resultsPlaceholderBorder : Palette.canvas, lineWidth: 0.5)
+        }
         .accessibilityHidden(true)
     }
 
     @ViewBuilder
     private var statusIcon: some View {
         switch row.stage {
+        case .queued: ResultIcon.loading.view()
         case .running:
             if reduceMotion {
-                loadingArc
+                ResultIcon.loading.view()
             } else {
                 TimelineView(.animation) { context in
-                    loadingArc.rotationEffect(.degrees(
+                    ResultIcon.loading.view().rotationEffect(.degrees(
                         context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360
                     ))
                 }
             }
         case .ready: ResultIcon.success.view()
         case .skipped: ResultIcon.skip.view()
-        case .unchanged, .failed: ResultIcon.minimum.view()
-        case .queued, .cancelled, .restored: Circle().fill(Palette.tertiary).frame(width: 6, height: 6)
+        case .unchanged: ResultIcon.minimum.view()
+        case .restored: ResultIcon.restored.view()
+        case .failed: ResultIcon.failed.view()
+        case .cancelled: ResultIcon.cancelled.view()
         }
-    }
-
-    private var loadingArc: some View {
-        // Figma's conic SVG uses foreignObject, which NSImage cannot render.
-        Circle().trim(from: 0, to: 0.75)
-            .stroke(AngularGradient(
-                gradient: Gradient(stops: [
-                    .init(color: .white, location: 0),
-                    .init(color: Palette.secondary, location: 0.75)
-                ]), center: .center
-            ), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-            .frame(width: 12, height: 12)
-            .rotationEffect(.degrees(90))
     }
 
     @ViewBuilder
     private var status: some View {
         if case let .failed(message) = row.stage {
-            Text(message).foregroundStyle(Palette.secondary)
+            let unreadableImage = message == FileIssue.unreadableImage.message
+            Text(message)
+                .font(unreadableImage ? .custom("PingFangSC-Medium", size: 14) : .system(size: 14, weight: .medium))
+                .foregroundStyle(unreadableImage ? Palette.failure : Palette.secondary)
                 .lineLimit(1).truncationMode(.tail).frame(maxWidth: 240, alignment: .trailing)
-        } else if row.exportIssue != nil && row.stage != .unchanged {
+        } else if row.writeIssue != nil && row.stage != .unchanged {
             Text("写入失败").foregroundStyle(Palette.secondary)
         } else if row.stage == .ready, let output = row.output, output.originalSize > 0 {
             HStack(spacing: 0) {

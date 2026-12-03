@@ -22,6 +22,12 @@ struct ComparisonView: View {
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if let output = row.output {
+                if output.compressed == nil {
+                    Text("两侧图像一致")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 HStack(spacing: 12) {
                     pane("原图", bytes: output.originalSize, image: original)
                     pane("压缩结果", bytes: output.resultSize, image: result)
