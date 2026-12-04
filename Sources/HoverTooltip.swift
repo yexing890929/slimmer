@@ -112,7 +112,7 @@ private struct TooltipBubble: View {
     let arrowOffset: CGFloat
 
     private var textWidth: CGFloat {
-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let font = NSFont.systemFont(ofSize: 11, weight: .regular)
         let width = (text as NSString).size(withAttributes: [.font: font]).width
         return min(304, ceil(width) + 1)
     }
@@ -121,7 +121,7 @@ private struct TooltipBubble: View {
         VStack(spacing: 0) {
             if !above { arrow }
             Text(verbatim: text)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(.white)
                 .lineLimit(3)
                 .truncationMode(.middle)

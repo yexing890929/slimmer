@@ -26,7 +26,7 @@ struct ExportFailureReport: View {
                         .accessibilityHidden(true)
                 }
                 Text(title)
-                    .font(.custom("PingFangSC-Medium", size: 16))
+                    .font(.custom("PingFangSC-Regular", size: 16))
                     .foregroundStyle(Palette.primary)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -37,7 +37,7 @@ struct ExportFailureReport: View {
                     ForEach(failures) { failure in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(failure.file.lastPathComponent)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: 14, weight: .regular))
                                 .foregroundStyle(Palette.primary)
                                 .frame(minHeight: 20, alignment: .leading)
                             Text(failure.reason)
@@ -58,7 +58,7 @@ struct ExportFailureReport: View {
 
             Button(action: dismiss) {
                 Text("我知道了")
-                    .font(.custom("PingFangSC-Medium", size: 12))
+                    .font(.custom("PingFangSC-Regular", size: 12))
                     .foregroundStyle(.white)
                     .frame(width: 96, height: 38)
             }

@@ -131,13 +131,11 @@ struct WorkspaceNoticeBar: View {
                 }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(notice.title)
-                    .font(.custom("PingFangSC-Medium", size: 14))
+                Text(noticeText(notice.title))
                     .foregroundStyle(Palette.primary)
                     .frame(minHeight: 20, alignment: .leading)
                 if let detail = notice.detail {
-                    Text(detail)
-                        .font(.custom("PingFangSC-Regular", size: 14))
+                    Text(noticeText(detail))
                         .foregroundStyle(Palette.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -146,12 +144,24 @@ struct WorkspaceNoticeBar: View {
             }
         }
     }
+
+    private func noticeText(_ text: String) -> AttributedString {
+        var styled = AttributedString(text)
+        styled.font = .custom("PingFangSC-Regular", size: 14)
+        for match in text.matches(of: #/[A-Za-z\p{Nd}]+/#) {
+            if let range = Range(match.range, in: styled) {
+                styled[range].font = .system(size: 14, weight: .regular)
+            }
+        }
+        return styled
+    }
 }
 
 private struct CompressionNoticeWidth: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let content = subviews.first else { return .zero }
-        let width = min(content.sizeThatFits(.unspecified).width, proposal.width ?? 640, 640)
+        let idealWidth = content.sizeThatFits(.unspecified).width
+        let width = min(max(idealWidth, 360), proposal.width ?? 640, 640)
         let size = content.sizeThatFits(ProposedViewSize(width: width, height: nil))
         return CGSize(width: width, height: size.height)
     }

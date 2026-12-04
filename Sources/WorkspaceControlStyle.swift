@@ -5,17 +5,19 @@ struct WorkspaceControlStyle: ButtonStyle {
 
     let kind: Kind
     let dimsWhenDisabled: Bool
+    let cornerRadius: CGFloat?
     @Environment(\.isEnabled) private var enabled
 
-    init(_ kind: Kind, dimsWhenDisabled: Bool = true) {
+    init(_ kind: Kind, dimsWhenDisabled: Bool = true, cornerRadius: CGFloat? = nil) {
         self.kind = kind
         self.dimsWhenDisabled = dimsWhenDisabled
+        self.cornerRadius = cornerRadius
     }
 
     func makeBody(configuration: Configuration) -> some View {
         Surface(kind: kind, enabled: enabled, pressed: configuration.isPressed,
                 opacity: enabled || kind == .editor || !dimsWhenDisabled ? 1 : 0.5,
-                label: configuration.label)
+                cornerRadius: cornerRadius, label: configuration.label)
     }
 
     private struct Surface<Label: View>: View {
@@ -23,6 +25,7 @@ struct WorkspaceControlStyle: ButtonStyle {
         let enabled: Bool
         let pressed: Bool
         let opacity: Double
+        let cornerRadius: CGFloat?
         let label: Label
         @State private var hovering = false
 
@@ -55,10 +58,15 @@ struct WorkspaceControlStyle: ButtonStyle {
             case .editor:
                 shape.fill(interactionFill)
             case .action:
-                shape.fill(Palette.primary)
+                let actionShape = if let cornerRadius {
+                    AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
+                } else {
+                    AnyShape(shape)
+                }
+                actionShape.fill(Palette.primary)
                     .shadow(color: Palette.primary.opacity(0.08), radius: 6, y: 2)
                     .overlay {
-                        shape.fill(.white.opacity(enabled ? (pressed ? 0.20 : (hovering ? 0.10 : 0)) : 0))
+                        actionShape.fill(.white.opacity(enabled ? (pressed ? 0.20 : (hovering ? 0.10 : 0)) : 0))
                     }
             }
         }

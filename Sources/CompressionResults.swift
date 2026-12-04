@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 private enum ResultIcon: String, CaseIterable {
-    case back, restore, refresh, delete, add, loading, success, skip, minimum, restored, cancelled, failed, placeholder, down, compare, reveal
+    case back, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, compare, reveal
 
     private var fileExtension: String {
         switch self {
-        case .delete, .loading, .success, .skip, .minimum, .restored, .reveal: "png"
+        case .loading, .reveal: "png"
         default: "svg"
         }
     }
@@ -15,6 +15,7 @@ private enum ResultIcon: String, CaseIterable {
         guard let url = Bundle.main.url(forResource: "Results" + icon.rawValue.capitalized,
                                         withExtension: icon.fileExtension, subdirectory: "Interface"),
               let image = NSImage(contentsOf: url) else { return nil }
+        if icon.fileExtension == "png" { image.size = NSSize(width: 16, height: 16) }
         return (icon, image)
     })
 
@@ -122,12 +123,14 @@ struct CompressionResults: View {
     }
 
     private var toolbar: some View {
-        let canExport = !workspace.busy && !workspace.targets.isEmpty
+        let exportCount = workspace.targets.count
+        let canExport = !workspace.busy && exportCount > 0
         let exportTitle = if workspace.exporting {
             "正在导出"
         } else {
             workspace.selection.isEmpty ? "导出全部" : "导出所选"
         }
+        let countSuffix = !workspace.exporting && !workspace.selection.isEmpty ? " (\(exportCount))" : ""
         return HStack {
             Button(action: workspace.returnToStart) {
                 ResultIcon.back.view(tint: Palette.primary)
@@ -143,12 +146,14 @@ struct CompressionResults: View {
 
             if workspace.outputMode == .copy {
                 Button(action: workspace.export) {
-                    Text(exportTitle)
-                        .font(.custom("PingFangSC-Medium", size: 14))
+                    Text("\(Text(exportTitle))\(Text(verbatim: countSuffix).font(.system(size: 14, weight: .regular)))")
+                        .font(.custom("PingFangSC-Regular", size: 14))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(width: 128, height: toolbarHeight)
                 }
-                .buttonStyle(WorkspaceControlStyle(.action))
+                .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 22))
                 .disabled(!canExport)
             }
         }
@@ -269,22 +274,24 @@ private struct CompressionResultRow: View {
                     .frame(width: 16, height: 16)
                 thumbnail
                 Text(row.input.url.lastPathComponent)
+                    .font(.system(size: 14, weight: .regular))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
                     sizeReadout
+                        .font(.system(size: 14, weight: .regular))
                         .monospacedDigit()
                     status
                     if row.exportFailed {
                         Text("导出失败")
-                            .font(.custom("PingFangSC-Medium", size: 14))
+                            .font(.custom("PingFangSC-Regular", size: 14))
                             .foregroundStyle(Palette.failure)
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
-            .font(.system(size: 14, weight: .medium))
+            .font(.system(size: 14, weight: .regular))
             .foregroundStyle(Palette.primary)
             .padding(.leading, 20)
             .frame(height: CompressionResults.rowHeight)
@@ -369,8 +376,7 @@ private struct CompressionResultRow: View {
     @ViewBuilder
     private var statusIcon: some View {
         switch row.stage {
-        case .queued: ResultIcon.loading.view()
-        case .running:
+        case .queued, .running:
             if reduceMotion {
                 ResultIcon.loading.view()
             } else {
@@ -381,11 +387,9 @@ private struct CompressionResultRow: View {
                 }
             }
         case .ready: ResultIcon.success.view()
-        case .skipped: ResultIcon.skip.view()
-        case .unchanged: ResultIcon.minimum.view()
+        case .skipped, .unchanged, .cancelled: ResultIcon.remind.view()
         case .restored: ResultIcon.restored.view()
         case .failed: ResultIcon.failed.view()
-        case .cancelled: ResultIcon.cancelled.view()
         }
     }
 
@@ -394,7 +398,7 @@ private struct CompressionResultRow: View {
         if case let .failed(message) = row.stage {
             let unreadableImage = message == FileIssue.unreadableImage.message
             Text(message)
-                .font(unreadableImage ? .custom("PingFangSC-Medium", size: 14) : .system(size: 14, weight: .medium))
+                .font(unreadableImage ? .custom("PingFangSC-Regular", size: 14) : .system(size: 14, weight: .regular))
                 .foregroundStyle(unreadableImage ? Palette.failure : Palette.secondary)
                 .lineLimit(1).truncationMode(.tail).frame(maxWidth: 240, alignment: .trailing)
         } else if row.writeIssue != nil && row.stage != .unchanged {
@@ -403,13 +407,16 @@ private struct CompressionResultRow: View {
             HStack(spacing: 0) {
                 Text((1 - Double(output.resultSize) / Double(output.originalSize))
                     .formatted(.percent.precision(.fractionLength(0))))
+                    .font(.system(size: 14, weight: .regular))
                 ResultIcon.down.view(tint: Palette.compressionSuccess)
             }
             .foregroundStyle(Palette.compressionSuccess)
             .accessibilityLabel("已压缩，节省 " + (1 - Double(output.resultSize) / Double(output.originalSize))
                 .formatted(.percent.precision(.fractionLength(0))))
         } else {
-            Text(row.stage.label).foregroundStyle(Palette.secondary)
+            Text(row.stage.label)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(Palette.secondary)
         }
     }
 

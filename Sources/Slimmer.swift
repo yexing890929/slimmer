@@ -566,10 +566,10 @@ struct Slimmer: App {
     var body: some Scene {
         Window("Slimmer", id: "main") {
             WorkspaceView(workspace: workspace)
-                .frame(minWidth: 780, minHeight: 490)
+                .frame(minWidth: 720, minHeight: 450)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 980, height: 640)
+        .defaultSize(width: 920, height: 600)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("添加文件…", action: workspace.chooseFiles)
@@ -661,8 +661,8 @@ struct WorkspaceView: View {
     private var emptyState: some View {
         VStack(spacing: 32) {
             VStack(spacing: 8) {
-                Text("拖入图片或文件夹，让我们开始吧")
-                    .font(.custom("PingFangSC-Semibold", size: 28))
+                Text("拖入图片或文件夹，轻松瘦身不翻车")
+                    .font(.custom("PingFangSC-Medium", size: 28))
                     .foregroundStyle(Palette.primary)
                     .frame(height: 40)
                 Text("JPEG / PNG / GIF / WebP ...")
@@ -672,11 +672,11 @@ struct WorkspaceView: View {
             }
             Button(action: workspace.chooseFiles) {
                 Text("添加文件")
-                    .font(.custom("PingFangSC-Medium", size: 18))
+                    .font(.custom("PingFangSC-Regular", size: 18))
                     .foregroundStyle(.white)
                     .frame(width: 240, height: 56)
             }
-            .buttonStyle(WorkspaceControlStyle(.action))
+            .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 28))
             .disabled(workspace.busy)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

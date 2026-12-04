@@ -107,7 +107,7 @@ struct WorkspaceMenus: View {
                 open(.quality)
             } label: {
                 Text(workspace.preset.menuTitle)
-                    .font(.custom("PingFangSC-Medium", size: 14))
+                    .font(.custom("PingFangSC-Regular", size: 14))
                     .foregroundStyle(Palette.primary)
                     .padding(.horizontal, workspace.preset == .compact ? 14 : 16)
                     .frame(height: 44)
@@ -180,7 +180,7 @@ struct WorkspaceMenus: View {
                 Spacer(minLength: 0)
                 WorkspaceIcon.arrow.view.rotationEffect(.degrees(90))
             }
-            .font(.custom("PingFangSC-Medium", size: 14))
+            .font(.custom("PingFangSC-Regular", size: 14))
             .foregroundStyle(Palette.primary)
             .padding(.horizontal, 12)
             .frame(width: 136, height: 36)
@@ -228,7 +228,7 @@ private struct ChoiceRow: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.custom("PingFangSC-Medium", size: 14))
+                .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.primary)
                 .frame(width: 128, height: 36)
                 .overlay(alignment: .leading) {
