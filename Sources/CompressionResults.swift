@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-private enum ResultIcon: String, CaseIterable {
-    case back, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, compare, reveal
+enum ResultIcon: String, CaseIterable {
+    case clear, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, compare, reveal
 
     private var fileExtension: String {
         switch self {
@@ -39,15 +39,14 @@ struct CompressionResults: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     fileprivate static let rowHeight: CGFloat = 56
     private let rowSpacing: CGFloat = 6
-    private let listTopInset: CGFloat = 32
-    private let toolbarInset: CGFloat = 20
+    private let listTopInset: CGFloat = 38
+    private let windowInset: CGFloat = 12
     private let toolbarHeight: CGFloat = 44
     private let listBottomClearance: CGFloat = 12
 
     var body: some View {
-        ScrollViewReader { proxy in
-            resultsList(proxy: proxy)
-        }
+        resultsList
+        .padding(.top, listTopInset)
         .background {
             Color.clear.contentShape(Rectangle()).onTapGesture(perform: workspace.clearSelection)
         }
@@ -62,7 +61,7 @@ struct CompressionResults: View {
                 }
                 toolbar
             }
-            .padding(toolbarInset)
+            .padding(windowInset)
         }
         .onExitCommand {
             if workspace.activity != nil { workspace.cancel() } else { workspace.clearSelection() }
@@ -70,17 +69,12 @@ struct CompressionResults: View {
         .tooltipLayer()
     }
 
-    private struct AppendVisibility: Equatable, Sendable {
-        let append: ResultListAppend
-        let fullyVisible: Bool
-    }
-
-    private func resultsList(proxy: ScrollViewProxy) -> some View {
-        let append = workspace.pendingAppendScroll
+    private var resultsList: some View {
         let rowHeight = Self.rowHeight
         let rowStride = rowHeight + rowSpacing
-        let topInset = listTopInset
-        let toolbarClearance = toolbarInset + toolbarHeight + listBottomClearance
+        let toolbarHeightWithInset = windowInset + toolbarHeight
+        let toolbarClearance = toolbarHeightWithInset + listBottomClearance
+        let contentHeight = CGFloat(workspace.rows.count) * rowStride - rowSpacing + toolbarClearance
 
         return ScrollView {
             LazyVStack(spacing: rowSpacing) {
@@ -93,31 +87,22 @@ struct CompressionResults: View {
                     )
                     .id(row.id)
                 }
-                // Keep the last row reachable above the floating toolbar.
+                // Keep the last row reachable above the bottom controls.
                 Color.clear.frame(height: toolbarClearance - rowSpacing)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: workspace.clearSelection)
                     .accessibilityHidden(true)
             }
-            .padding(.leading, 9)
-            .padding(.trailing, 12)
-            .padding(.top, topInset)
-            .onGeometryChange(for: AppendVisibility?.self) { geometry in
-                guard let append, let viewport = geometry.bounds(of: .scrollView(axis: .vertical)),
-                      viewport.height > 0 else { return nil }
-                // Every row has a fixed height, including rows the lazy stack has yet to display.
-                let top = topInset + CGFloat(append.firstRowIndex) * rowStride
-                let bottom = top + rowHeight
-                guard geometry.size.height >= bottom + toolbarClearance - 0.5 else { return nil }
-                let fullyVisible = top >= viewport.minY - 0.5
-                    && bottom <= viewport.maxY + 0.5
-                return AppendVisibility(append: append, fullyVisible: fullyVisible)
-            } action: { visibility in
-                guard let visibility, workspace.consumeAppendScroll(visibility.append),
-                      !visibility.fullyVisible else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
-                    proxy.scrollTo(visibility.append.firstRowID, anchor: .top)
-                }
+            .padding(.horizontal, windowInset)
+            // Every row has a fixed height. Give AppKit the final content size before lazy rows appear.
+            .frame(height: contentHeight, alignment: .top)
+            .background {
+                ResultAppendScroll(append: workspace.pendingAppendScroll, rowStride: rowStride,
+                                   rowHeight: rowHeight, contentHeight: contentHeight,
+                                   bottomObstruction: toolbarHeightWithInset, reduceMotion: reduceMotion,
+                                   resolve: workspace.consumeAppendScroll)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }
@@ -130,34 +115,46 @@ struct CompressionResults: View {
         } else {
             workspace.selection.isEmpty ? "导出全部" : "导出所选"
         }
-        let countSuffix = !workspace.exporting && !workspace.selection.isEmpty ? " (\(exportCount))" : ""
+        let showsExportCount = !workspace.exporting && !workspace.selection.isEmpty
         return HStack {
             Button(action: workspace.returnToStart) {
-                ResultIcon.back.view(tint: Palette.primary)
+                ResultIcon.clear.view(tint: Palette.primary)
                     .frame(width: toolbarHeight, height: toolbarHeight)
             }
             .buttonStyle(WorkspaceControlStyle(.toolbar))
             .disabled(!workspace.canReturn)
-            .accessibilityLabel("返回")
+            .accessibilityLabel("清空")
             .accessibilityHint("清空当前批次并返回")
-            .hoverTooltip("清空当前批次并返回")
+            .hoverTooltip("清空")
 
             Spacer()
 
             if workspace.outputMode == .copy {
                 Button(action: workspace.export) {
-                    Text("\(Text(exportTitle))\(Text(verbatim: countSuffix).font(.system(size: 14, weight: .regular)))")
-                        .font(.custom("PingFangSC-Regular", size: 14))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(width: 128, height: toolbarHeight)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(exportTitle)
+                        if showsExportCount {
+                            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
+                                Text(verbatim: "(")
+                                Text(verbatim: String(exportCount))
+                                    .font(.system(size: 14, weight: .regular))
+                                Text(verbatim: ")")
+                            }
+                            .fixedSize()
+                        }
+                    }
+                    .font(.custom("PingFangSC-Regular", size: 14))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: 128, height: toolbarHeight)
                 }
+                .accessibilityLabel(showsExportCount ? "\(exportTitle) (\(exportCount))" : exportTitle)
                 .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 22))
                 .disabled(!canExport)
             }
         }
-        .overlay {
+        .overlay(alignment: workspace.outputMode == .overwrite ? .trailing : .center) {
             HStack(spacing: 8) {
                 editor
                 Button(action: workspace.chooseFiles) {
@@ -171,6 +168,7 @@ struct CompressionResults: View {
             }
         }
     }
+
 
     private var editor: some View {
         HStack(spacing: 4) {
@@ -191,6 +189,104 @@ struct CompressionResults: View {
         shape.fill(fill)
             .shadow(color: Palette.primary.opacity(0.08), radius: 6, y: 2)
             .overlay { shape.strokeBorder(border, lineWidth: 0.5) }
+    }
+}
+
+private struct ResultAppendScroll: NSViewRepresentable {
+    let append: ResultListAppend?
+    let rowStride: CGFloat
+    let rowHeight: CGFloat
+    let contentHeight: CGFloat
+    let bottomObstruction: CGFloat
+    let reduceMotion: Bool
+    let resolve: (ResultListAppend) -> Bool
+
+    func makeNSView(context: Context) -> ScrollAnchorView { ScrollAnchorView() }
+
+    func updateNSView(_ view: ScrollAnchorView, context: Context) {
+        view.request = append == nil ? nil : self
+        view.scheduleScroll()
+    }
+
+    final class ScrollAnchorView: NSView {
+        var request: ResultAppendScroll?
+        private var scheduled = false
+        private var scrollAnimation: Task<Void, Never>?
+
+        override var isFlipped: Bool { true }
+
+        override func layout() {
+            super.layout()
+            scheduleScroll()
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            scheduleScroll()
+        }
+
+        func scheduleScroll() {
+            guard request != nil, !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                scheduled = false
+                scrollIfNeeded()
+            }
+        }
+
+        private func scrollIfNeeded() {
+            guard let request, let append = request.append, let scrollView = enclosingScrollView,
+                  let document = scrollView.documentView else { return }
+            let clip = scrollView.contentView
+            let viewport = convert(clip.bounds, from: clip)
+            let top = CGFloat(append.firstRowIndex) * request.rowStride
+            let bottom = top + request.rowHeight
+            // Layout must include the full batch and the trailing space for the toolbar.
+            guard viewport.height > 0, bounds.height >= request.contentHeight - 0.5,
+                  document.bounds.height >= request.contentHeight - 0.5 else { return }
+
+            let fullyVisible = top >= viewport.minY - 0.5
+                && bottom <= viewport.maxY - request.bottomObstruction + 0.5
+            self.request = nil
+            guard request.resolve(append) else { return }
+            scrollAnimation?.cancel()
+            guard !fullyVisible else { return }
+
+            let targetY = clip.convert(CGPoint(x: 0, y: clip.isFlipped ? top : top + viewport.height), from: self).y
+            let target = CGRect(x: clip.bounds.minX, y: targetY, width: clip.bounds.width, height: clip.bounds.height)
+            let origin = clip.constrainBoundsRect(target).origin
+
+            if request.reduceMotion {
+                clip.scroll(to: origin)
+                scrollView.reflectScrolledClipView(clip)
+            } else {
+                animateScroll(in: scrollView, to: origin)
+            }
+        }
+
+        private func animateScroll(in scrollView: NSScrollView, to target: CGPoint) {
+            let start = scrollView.contentView.bounds.origin
+            let startedAt = ContinuousClock.now
+            let duration: Duration = .milliseconds(300)
+            scrollAnimation = Task { [weak scrollView] in
+                var lastOrigin = start
+                var progress = 0.0
+                while progress < 1 {
+                    do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                    guard let scrollView else { return }
+                    let clip = scrollView.contentView
+                    // A wheel, trackpad, or scrollbar can move the viewport between steps.
+                    guard abs(clip.bounds.minY - lastOrigin.y) <= 0.5 else { return }
+                    progress = min(1, startedAt.duration(to: .now) / duration)
+                    let eased = progress * progress * (3 - 2 * progress)
+                    let y = start.y + (target.y - start.y) * eased
+                    clip.scroll(to: CGPoint(x: start.x, y: y))
+                    scrollView.reflectScrolledClipView(clip)
+                    lastOrigin = clip.bounds.origin
+                }
+            }
+        }
     }
 }
 
@@ -279,10 +375,12 @@ private struct CompressionResultRow: View {
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
-                    sizeReadout
-                        .font(.system(size: 14, weight: .regular))
-                        .monospacedDigit()
-                    status
+                    HStack(spacing: savingsRatio == nil ? 20 : 6) {
+                        sizeReadout
+                            .font(.system(size: 14, weight: .regular))
+                            .monospacedDigit()
+                        status
+                    }
                     if row.exportFailed {
                         Text("导出失败")
                             .font(.custom("PingFangSC-Regular", size: 14))
@@ -358,17 +456,15 @@ private struct CompressionResultRow: View {
             failedPlaceholder ? Palette.canvas : Palette.menuHover
             if let image = row.thumbnail {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
-            } else if failedPlaceholder {
-                ResultIcon.placeholder.view()
             } else {
-                Image(systemName: "photo").foregroundStyle(Palette.tertiary)
+                ResultIcon.placeholder.view()
             }
         }
         .frame(width: 48, height: 48)
         .clipShape(.rect(cornerRadius: 4))
         .overlay {
             RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(failedPlaceholder ? Palette.resultsPlaceholderBorder : Palette.canvas, lineWidth: 0.5)
+                .strokeBorder(Palette.resultsPlaceholderBorder, lineWidth: 0.5)
         }
         .accessibilityHidden(true)
     }
@@ -403,21 +499,26 @@ private struct CompressionResultRow: View {
                 .lineLimit(1).truncationMode(.tail).frame(maxWidth: 240, alignment: .trailing)
         } else if row.writeIssue != nil && row.stage != .unchanged {
             Text("写入失败").foregroundStyle(Palette.secondary)
-        } else if row.stage == .ready, let output = row.output, output.originalSize > 0 {
+        } else if let savingsRatio {
+            let percentage = savingsRatio.formatted(.percent.precision(.fractionLength(0)))
             HStack(spacing: 0) {
-                Text((1 - Double(output.resultSize) / Double(output.originalSize))
-                    .formatted(.percent.precision(.fractionLength(0))))
+                Text(percentage)
                     .font(.system(size: 14, weight: .regular))
                 ResultIcon.down.view(tint: Palette.compressionSuccess)
             }
             .foregroundStyle(Palette.compressionSuccess)
-            .accessibilityLabel("已压缩，节省 " + (1 - Double(output.resultSize) / Double(output.originalSize))
-                .formatted(.percent.precision(.fractionLength(0))))
+            .accessibilityLabel("已压缩，节省 \(percentage)")
         } else {
             Text(row.stage.label)
-                .font(.system(size: 14, weight: .regular))
+                .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.secondary)
         }
+    }
+
+    private var savingsRatio: Double? {
+        guard row.stage == .ready, row.writeIssue == nil,
+              let output = row.output, output.originalSize > 0 else { return nil }
+        return 1 - Double(output.resultSize) / Double(output.originalSize)
     }
 
     private var shownSize: Int? {

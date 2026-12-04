@@ -10,7 +10,7 @@ enum Palette {
     static let menuHover = sRGB(0xF5F5FA)
     static let resultsRowHover = sRGB(0xFAFAFC)
     static let tooltipBackground = sRGB(0x1E1E1E)
-    static let resultsControlBorder = sRGB(0xEEEEF3)
+    static let resultsControlBorder = sRGB(0xE8E8F0)
     static let resultsPlaceholderBorder = sRGB(0xE8E8F0)
     static let compressionSuccess = sRGB(0x22A875)
     static let failure = sRGB(0xF04848)

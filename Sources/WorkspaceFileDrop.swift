@@ -3,8 +3,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum FileDropRegion {
-    static let inset: CGFloat = 9
-    static let shape = RoundedRectangle(cornerRadius: 12)
+    static let inset: CGFloat = 12
+    static let shape = RoundedRectangle(cornerRadius: 4, style: .circular)
 
     static func contains(_ point: CGPoint, in size: CGSize) -> Bool {
         let bounds = CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset)
@@ -82,7 +82,7 @@ struct FileDropFeedback: View {
         if FileDropRegion.contains(location, in: size) {
             mask
                 .fill(Palette.compressionSuccess.opacity(0.10))
-                .overlay {
+                .background {
                     GeometryReader { _ in
                         if let glow = Self.glow {
                             Image(nsImage: glow)

@@ -90,10 +90,10 @@ final class Workspace: ObservableObject {
         didSet { UserDefaults.standard.set(outputMode.rawValue, forKey: "outputMode") }
     }
     @Published var activity: String?
-    @Published var progress = ""
+    @Published private(set) var compressionFeedback: CompressionFeedback?
     @Published var exporting = false
     @Published var notice = ""
-    @Published private(set) var workspaceNotice: WorkspaceNotice?
+    @Published private(set) var exportNotice: WorkspaceNotice?
     @Published var showingExportReport = false
     @Published private(set) var exportFailures: [ExportFailure] = []
     var exportFailureTitle: String { "\(exportFailures.count) 张导出失败" }
@@ -110,8 +110,9 @@ final class Workspace: ObservableObject {
     var targets: [Row] {
         rows.filter { $0.output != nil && (selection.isEmpty || selection.contains($0.id)) }
     }
-    var busy: Bool { activity != nil || exporting || clearingBatch }
-    var canInspectResults: Bool { !clearingBatch && !restoring }
+    private var awaitingExportReport: Bool { exportNotice != nil && !exportFailures.isEmpty }
+    var busy: Bool { activity != nil || exporting || clearingBatch || awaitingExportReport }
+    var canInspectResults: Bool { !clearingBatch && !restoring && !awaitingExportReport }
     var canReturn: Bool { !clearingBatch && (!busy || task != nil) }
     var canRestore: Bool {
         !busy && rows.contains { selection.contains($0.id) && ($0.applied != nil || $0.output?.compressed != nil) }
@@ -175,8 +176,8 @@ final class Workspace: ObservableObject {
     private func importFiles(_ resolveURLs: @escaping () async -> [URL]) {
         guard !busy else { return }
         notice = ""
-        workspaceNotice = nil
-        progress = ""
+        exportNotice = nil
+        compressionFeedback = nil
         activity = "正在扫描文件"
         task = Task {
             defer { activity = nil; task = nil }
@@ -184,7 +185,7 @@ final class Workspace: ObservableObject {
                 let urls = await resolveURLs()
                 try Task.checkCancellation()
                 guard !urls.isEmpty else {
-                    workspaceNotice = WorkspaceNotice(tone: .warning, title: "无有效文件", detail: "无法读取拖入的文件。")
+                    compressionFeedback = .result(WorkspaceNotice(tone: .warning, title: "无有效文件", detail: "无法读取拖入的文件。"))
                     return
                 }
                 let inputs = try await inBackground {
@@ -206,16 +207,18 @@ final class Workspace: ObservableObject {
                 }
                 let duplicates = inputs.count - additions.count
                 guard rows.count > start else {
-                    workspaceNotice = CompressionBatchSummary(duplicates: duplicates).notice()
+                    compressionFeedback = .result(CompressionBatchSummary(duplicates: duplicates).notice())
                     return
                 }
                 await process(Array(start..<rows.count), duplicates: duplicates)
             } catch is CancellationError {
                 if !clearingBatch {
-                    workspaceNotice = WorkspaceNotice(tone: .warning, title: "压缩已取消", detail: "已取消导入。")
+                    compressionFeedback = .result(WorkspaceNotice(tone: .warning, title: "压缩已取消", detail: "已取消导入。"))
                 }
             } catch {
-                workspaceNotice = WorkspaceNotice(tone: .failure, title: "压缩失败", detail: error.localizedDescription)
+                if !clearingBatch {
+                    compressionFeedback = .result(WorkspaceNotice(tone: .failure, title: "压缩失败", detail: error.localizedDescription))
+                }
             }
         }
     }
@@ -226,8 +229,8 @@ final class Workspace: ObservableObject {
             selection.contains(rows[$0].id) && rows[$0].canRecompress
         }
         notice = ""
-        workspaceNotice = nil
-        progress = ""
+        exportNotice = nil
+        compressionFeedback = nil
         activity = "正在压缩"
         for index in indices where rows[index].exportFailed {
             rows[index].exportFailed = false
@@ -253,14 +256,20 @@ final class Workspace: ObservableObject {
                 UserDefaults.standard.set(knownResults, forKey: "compressedFingerprints")
             }
         }
-        progress = "0/\(indices.count)"
+        compressionFeedback = .progress(CompressionProgress(total: indices.count))
         for (position, index) in indices.enumerated() {
             if Task.isCancelled {
                 if rows[index].output == nil { rows[index].stage = .cancelled }
                 summary.unfinished += 1
                 continue
             }
-            defer { progress = "\(position + 1)/\(indices.count)" }
+            defer {
+                // Reserve 100% until all results have finished publishing to the list.
+                if !Task.isCancelled, case .progress(var progress) = compressionFeedback {
+                    progress.completed = min(position + 1, progress.total - 1)
+                    compressionFeedback = .progress(progress)
+                }
+            }
             let previous = rows[index]
             let loadingDeadline = ContinuousClock.now + .milliseconds(500)
             rows[index].stage = .running
@@ -361,19 +370,30 @@ final class Workspace: ObservableObject {
             }
         }
         for result in pendingResults { await result.value }
-        if !clearingBatch { workspaceNotice = summary.notice(cancelled: Task.isCancelled) }
+        if !clearingBatch { compressionFeedback = .result(summary.notice(cancelled: Task.isCancelled)) }
     }
 
-    func cancel() { task?.cancel() }
+    func cancel() {
+        guard let task, !task.isCancelled else { return }
+        if case .progress(var progress) = compressionFeedback {
+            progress.cancelling = true
+            compressionFeedback = .progress(progress)
+        }
+        task.cancel()
+    }
+
+    func dismissFeedback(_ id: UUID) {
+        if case .result(let notice) = compressionFeedback, notice.id == id { compressionFeedback = nil }
+        if exportNotice?.id == id {
+            exportNotice = nil
+            showingExportReport = !exportFailures.isEmpty
+        }
+    }
 
     func consumeAppendScroll(_ append: ResultListAppend) -> Bool {
         guard pendingAppendScroll == append else { return false }
         pendingAppendScroll = nil
         return true
-    }
-
-    func dismissWorkspaceNotice(_ id: UUID) {
-        if workspaceNotice?.id == id { workspaceNotice = nil }
     }
 
     func returnToStart() {
@@ -396,9 +416,9 @@ final class Workspace: ObservableObject {
         rows.removeAll()
         known.removeAll()
         clearSelection()
-        progress = ""
+        compressionFeedback = nil
         notice = ""
-        workspaceNotice = nil
+        exportNotice = nil
         showingExportReport = false
         exportFailures = []
         showingResults = false
@@ -422,7 +442,7 @@ final class Workspace: ObservableObject {
         let indices = rows.indices.filter { selection.contains(rows[$0].id) }
         restoring = true
         activity = "正在恢复"
-        progress = ""
+        compressionFeedback = nil
         notice = ""
         Task {
             defer { restoring = false; activity = nil }
@@ -488,7 +508,8 @@ final class Workspace: ObservableObject {
         panel.prompt = "导出到此处"
         panel.directoryURL = UserDefaults.standard.url(forKey: "exportDirectory")
         guard panel.runModal() == .OK, let directory = panel.url else { return }
-        workspaceNotice = nil
+        compressionFeedback = nil
+        exportNotice = nil
         UserDefaults.standard.set(directory, forKey: "exportDirectory")
         exporting = true
         notice = ""
@@ -510,19 +531,7 @@ final class Workspace: ObservableObject {
                 }
             }
             exportFailures = failures
-            switch (succeeded, failures.isEmpty) {
-            case (0, true):
-                break
-            case (0, false):
-                workspaceNotice = WorkspaceNotice(tone: .failure, title: exportFailureTitle, detail: nil)
-            case (_, true):
-                workspaceNotice = WorkspaceNotice(tone: .success, title: "导出成功，已导出 \(succeeded) 张", detail: nil)
-            case (_, false):
-                workspaceNotice = WorkspaceNotice(tone: .success,
-                                                  title: "部分导出成功，已导出 \(succeeded) 张，\(exportFailureTitle)",
-                                                  detail: nil)
-            }
-            showingExportReport = !failures.isEmpty
+            exportNotice = WorkspaceNotice.exportResult(succeeded: succeeded, failed: failures.count)
             exporting = false
         }
     }
@@ -619,12 +628,11 @@ struct WorkspaceView: View {
                 canDrop: { !workspace.busy }, accept: workspace.add
             ))
             .overlay(alignment: .bottom) {
-                if let notice = workspace.workspaceNotice {
-                    WorkspaceNoticePresentation(notice: notice, dismiss: workspace.dismissWorkspaceNotice)
-                        .id(notice.id)
-                        .padding(.bottom, 20)
-                        .allowsHitTesting(false)
-                }
+                WorkspaceFeedbackPresentation(
+                    feedback: workspace.exportNotice.map(CompressionFeedback.result) ?? workspace.compressionFeedback,
+                    resultDuration: workspace.exportNotice == nil ? .seconds(3) : .milliseconds(1_500),
+                    cancel: workspace.cancel, dismiss: workspace.dismissFeedback
+                )
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -662,21 +670,21 @@ struct WorkspaceView: View {
         VStack(spacing: 32) {
             VStack(spacing: 8) {
                 Text("拖入图片或文件夹，轻松瘦身不翻车")
-                    .font(.custom("PingFangSC-Medium", size: 28))
+                    .font(.custom("PingFangSC-Medium", size: 24))
                     .foregroundStyle(Palette.primary)
-                    .frame(height: 40)
+                    .frame(height: 34)
                 Text("JPEG / PNG / GIF / WebP ...")
                     .font(.system(size: 14))
                     .foregroundStyle(Palette.secondary)
-                    .frame(height: 16)
+                    .frame(height: 17)
             }
             Button(action: workspace.chooseFiles) {
                 Text("添加文件")
-                    .font(.custom("PingFangSC-Regular", size: 18))
+                    .font(.custom("PingFangSC-Regular", size: 16))
                     .foregroundStyle(.white)
-                    .frame(width: 240, height: 56)
+                    .frame(width: 232, height: 56)
             }
-            .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 28))
+            .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 28, showsShadow: false))
             .disabled(workspace.busy)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -685,7 +693,7 @@ struct WorkspaceView: View {
                 if let activity = workspace.activity {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("\(activity)  \(workspace.progress)")
+                        Text(activity)
                         Button("取消", action: workspace.cancel)
                     }
                 } else if !workspace.notice.isEmpty {
@@ -695,13 +703,13 @@ struct WorkspaceView: View {
             }
             .font(.custom("PingFangSC-Regular", size: 12))
             .foregroundStyle(Palette.secondary)
-            .padding(.leading, 20).padding(.bottom, 16)
+            .padding([.leading, .bottom], 12)
         }
     }
 
     private var outputModeLabel: some View {
         Text(workspace.outputMode.rawValue)
-            .font(.system(size: 12))
+            .font(.custom("PingFangSC-Regular", size: 12))
             .foregroundStyle(Palette.secondary)
             .frame(height: 16)
             .accessibilityLabel("输出模式：\(workspace.outputMode.rawValue)")

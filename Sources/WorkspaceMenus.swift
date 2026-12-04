@@ -62,7 +62,7 @@ struct WorkspaceMenus: View {
     @State private var section: Section?
     @State private var hover: Section?
     @State private var windowID: ObjectIdentifier?
-    private let topInset: CGFloat = 20
+    private let windowInset: CGFloat = 12
     private let presets: [Preset] = [.compact, .balanced, .quality]
 
     var body: some View {
@@ -74,17 +74,17 @@ struct WorkspaceMenus: View {
                     .accessibilityHidden(true)
             }
             controls
-                .padding(.trailing, 20)
-                .padding(.top, topInset)
+                .padding(.trailing, windowInset)
+                .padding(.top, windowInset)
             if menu == .quality {
                 qualityMenu(shadowOffset: 4)
-                    .padding(.trailing, 76)
-                    .padding(.top, topInset)
+                    .padding(.trailing, windowInset + 56)
+                    .padding(.top, windowInset)
             }
             if menu == .settings {
                 settingsMenu
-                    .padding(.trailing, 20)
-                    .padding(.top, topInset)
+                    .padding(.trailing, windowInset)
+                    .padding(.top, windowInset)
             }
         }
         .background {
@@ -248,6 +248,9 @@ struct WorkspaceWindow: NSViewRepresentable {
     func updateNSView(_ view: ChromeView, context: Context) {}
 
     final class ChromeView: NSView {
+        private static let buttonTypes: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        private let buttonInset: CGFloat = 12
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             // SwiftUI finishes configuring the native title bar after attaching this view.
@@ -259,9 +262,31 @@ struct WorkspaceWindow: NSViewRepresentable {
                 window.titlebarAppearsTransparent = true
                 window.titlebarSeparatorStyle = .none
                 window.backgroundColor = NSColor(Palette.canvas)
-                for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                for type in Self.buttonTypes {
                     window.standardWindowButton(type)?.isHidden = false
                 }
+                self?.positionWindowButtons()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            // AppKit may lay out the title bar again after the content view resizes.
+            DispatchQueue.main.async { [weak self] in self?.positionWindowButtons() }
+        }
+
+        private func positionWindowButtons() {
+            guard let window, !window.styleMask.contains(.fullScreen),
+                  let close = window.standardWindowButton(.closeButton) else { return }
+            let closeFrame = close.convert(close.bounds, to: nil)
+            let dx = buttonInset - closeFrame.minX
+            let dy = window.frame.height - buttonInset - closeFrame.maxY
+            guard abs(dx) > 0.01 || abs(dy) > 0.01 else { return }
+
+            for type in Self.buttonTypes {
+                guard let button = window.standardWindowButton(type), let parent = button.superview else { continue }
+                let frame = button.convert(button.bounds, to: nil).offsetBy(dx: dx, dy: dy)
+                button.setFrameOrigin(parent.convert(frame, from: nil).origin)
             }
         }
     }
