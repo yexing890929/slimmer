@@ -2,8 +2,13 @@ import AppKit
 import SwiftUI
 
 extension View {
+    @ViewBuilder
     func hoverTooltip(_ text: String?) -> some View {
-        modifier(HoverTooltip(text: text))
+        if let text {
+            modifier(HoverTooltip(text: text))
+        } else {
+            self
+        }
     }
 
     func tooltipLayer() -> some View {
@@ -21,14 +26,14 @@ extension View {
 }
 
 private struct HoverTooltip: ViewModifier {
-    let text: String?
+    let text: String
     @State private var hoverID: UUID?
 
     func body(content: Content) -> some View {
         content
             .onHover { hoverID = $0 ? UUID() : nil }
             .anchorPreference(key: TooltipPreference.self, value: .bounds) { bounds in
-                guard let hoverID, let text else { return nil }
+                guard let hoverID else { return nil }
                 return TooltipTarget(id: hoverID, text: text, bounds: bounds)
             }
     }

@@ -326,6 +326,10 @@ private struct CompressionResultRow: View {
     @State private var settledSizeAt: Date?
     private let sizeTransitionDuration: TimeInterval = 0.48
     private var canCompare: Bool { canInspect && row.canCompare }
+    private var unsupportedFormatDetail: String? {
+        if case let .unsupportedFormat(detail) = row.stage { return detail }
+        return nil
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -445,13 +449,17 @@ private struct CompressionResultRow: View {
     }
 
     private var tooltip: String? {
+        guard unsupportedFormatDetail == nil else { return nil }
         if let issue = row.writeIssue { return issue }
         if case let .failed(message) = row.stage { return message }
         return nil
     }
 
     private var thumbnail: some View {
-        let failedPlaceholder = if case .failed = row.stage { row.thumbnail == nil } else { false }
+        let failedPlaceholder = switch row.stage {
+        case .failed, .unsupportedFormat: row.thumbnail == nil
+        default: false
+        }
         return ZStack {
             failedPlaceholder ? Palette.canvas : Palette.menuHover
             if let image = row.thumbnail {
@@ -485,13 +493,20 @@ private struct CompressionResultRow: View {
         case .ready: ResultIcon.success.view()
         case .skipped, .unchanged, .cancelled: ResultIcon.remind.view()
         case .restored: ResultIcon.restored.view()
-        case .failed: ResultIcon.failed.view()
+        case .failed, .unsupportedFormat: ResultIcon.failed.view()
         }
     }
 
     @ViewBuilder
     private var status: some View {
-        if case let .failed(message) = row.stage {
+        if let detail = unsupportedFormatDetail {
+            Text(row.stage.label)
+                .font(.custom("PingFangSC-Regular", size: 14))
+                .foregroundStyle(Palette.failure)
+                .contentShape(Rectangle())
+                .hoverTooltip(detail)
+                .accessibilityHint(detail)
+        } else if case let .failed(message) = row.stage {
             let unreadableImage = message == FileIssue.unreadableImage.message
             Text(message)
                 .font(unreadableImage ? .custom("PingFangSC-Regular", size: 14) : .system(size: 14, weight: .regular))

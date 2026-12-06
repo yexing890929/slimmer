@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 enum Stage: Equatable {
     case queued, running, ready, skipped, unchanged, restored, cancelled, failed(String)
+    case unsupportedFormat(String)
 
     var label: String {
         switch self {
@@ -16,6 +17,7 @@ enum Stage: Equatable {
         case .restored: "已恢复"
         case .cancelled: "已取消"
         case .failed: "处理失败"
+        case .unsupportedFormat: "图片格式不支持"
         }
     }
 }
@@ -361,10 +363,11 @@ final class Workspace: ObservableObject {
                 summary.unfinished += 1
             } catch {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
-                rows[index].stage = .failed(error.localizedDescription)
                 if (error as? FileIssue)?.unsupportedFormat == true {
+                    rows[index].stage = .unsupportedFormat(error.localizedDescription)
                     summary.unsupported += 1
                 } else {
+                    rows[index].stage = .failed(error.localizedDescription)
                     summary.failed += 1
                 }
             }
