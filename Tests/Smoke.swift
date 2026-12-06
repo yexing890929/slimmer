@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -171,10 +172,12 @@ enum Smoke {
             }
             try Compression.export(input, output: output, to: export)
             if input.url.lastPathComponent == "same.jpg", input.folders.count == 3 {
-                try Compression.export(input, output: output, to: export)
-                try Compression.export(input, output: output, to: export)
+                let second = try Compression.export(input, output: output, to: export)
+                let third = try Compression.export(input, output: output, to: export)
                 let collision = export.appendingPathComponent("素材/界面/图标/same (3).jpg")
                 try require(fm.fileExists(atPath: collision.path), "non-overwriting collision handling")
+                try require(second.lastPathComponent == "same (2).jpg" && third.path == collision.path,
+                            "export returns the actual collision-resolved destination")
             }
             let after = try Data(contentsOf: input.url)
             try require(before == after, "original changed")
@@ -200,6 +203,53 @@ enum Smoke {
             exportFailed = true
         }
         try require(exportFailed, "invalid destination accepted")
+
+        let replacementURL = root.appendingPathComponent("replace.jpg")
+        let original = try Data(contentsOf: output.original)
+        let replacement = Input(url: replacementURL, folders: [])
+        try original.write(to: replacementURL)
+        try require(output.compressed != nil, "overwrite requires a smaller fixture")
+        let expected = try Data(contentsOf: output.file)
+        let replaced = try Compression.overwrite(replacement, output: output)
+        let replacedBytes = try Data(contentsOf: replacementURL)
+        try require(replaced && replacedBytes == expected, "overwrite writes the compressed bytes")
+        let repeated = try Compression.overwrite(replacement, output: output)
+        try require(!repeated, "already written result is skipped")
+        let skipped = try Compression.process(replacement, preset: .balanced, cache: cache, tools: tools,
+                                              knownResults: [Data(SHA256.hash(data: expected))])
+        let skippedBytes = try Data(contentsOf: skipped.file)
+        try require(skipped.alreadyCompressed && skipped.compressed == nil && skippedBytes == expected,
+                    "recognised compressed input keeps its bytes")
+        let direct = try Compression.process(replacement, preset: .compact, cache: cache, tools: tools)
+        let recompressed = try Compression.process(representative, preset: .compact, cache: cache, tools: tools,
+                                                   previous: output)
+        let directBytes = try Data(contentsOf: direct.file)
+        let recompressedBytes = try Data(contentsOf: recompressed.file)
+        try require(recompressedBytes == directBytes && recompressed.resultSize < output.resultSize,
+                    "recompression uses the previous result even when the source is still the original")
+        try require(recompressed.originalSize == original.count, "recompression preserves the original baseline")
+        _ = try Compression.overwrite(replacement, output: recompressed, replacing: output)
+        let minimum = try Compression.process(replacement, preset: .quality, cache: cache, tools: tools,
+                                              previous: recompressed)
+        try require(minimum.file == recompressed.file && minimum.resultSize == recompressed.resultSize,
+                    "a pass with no further savings keeps the previous result")
+        let minimumBytes = try Data(contentsOf: replacementURL)
+        try require(minimumBytes == recompressedBytes, "a pass with no further savings keeps source bytes")
+        try Compression.restore(replacement, from: recompressed)
+        let restored = try Data(contentsOf: replacementURL)
+        try require(restored == original, "restoring a recompressed file returns the original bytes")
+        let edited = Data([1, 2, 3])
+        try edited.write(to: replacementURL)
+        do {
+            _ = try Compression.overwrite(replacement, output: output)
+            throw FileIssue("modified source was overwritten")
+        } catch let issue as FileIssue where issue.message == "源文件自压缩后已修改，请重新导入" {}
+        let editedBytes = try Data(contentsOf: replacementURL)
+        try require(editedBytes == edited, "modified source retained")
+        do {
+            try Compression.restore(replacement, from: output)
+            throw FileIssue("restore overwrote an externally modified file")
+        } catch let issue as FileIssue where issue.message == "源文件自压缩后已修改，请重新导入" {}
 
         let cancelled = Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }

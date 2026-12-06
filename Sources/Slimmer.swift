@@ -1,29 +1,73 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 enum Stage: Equatable {
-    case queued, running, ready, unchanged, cancelled, failed(String)
+    case queued, running, ready, skipped, unchanged, restored, cancelled, failed(String)
+    case unsupportedFormat(String)
 
     var label: String {
         switch self {
         case .queued: "等待中"
         case .running: "压缩中"
         case .ready: "已压缩"
-        case .unchanged: "未缩小 · 保留原图"
+        case .skipped: "跳过已压缩"
+        case .unchanged: "已最小"
+        case .restored: "已恢复"
         case .cancelled: "已取消"
         case .failed: "处理失败"
+        case .unsupportedFormat: "图片格式不支持"
         }
     }
 }
 
 struct Row: Identifiable {
+    struct Completion {
+        let date: Date
+        let inputSize: Int
+    }
+
     let input: Input
     var id: URL { input.id }
     var stage = Stage.queued
     var output: Output?
+    var applied: Output?
+    var sourceSize: Int?
+    var completion: Completion?
     var thumbnail: CGImage?
-    var exportIssue: String?
+    var writeIssue: String?
+    var exportedURL: URL?
+    var exportFailed = false
+
+    var hasSettled: Bool { stage != .queued && stage != .running }
+
+    var canCompare: Bool { hasSettled && output != nil }
+
+    func revealTarget(in mode: OutputMode) -> (url: URL, title: String)? {
+        guard hasSettled else { return nil }
+        if mode == .copy, let exportedURL { return (exportedURL, "定位导出文件") }
+        if mode == .overwrite {
+            return (input.url, applied == nil ? "定位原文件" : "定位覆盖后的文件")
+        }
+        if stage == .skipped || stage == .restored { return (input.url, "定位原文件") }
+        return nil
+    }
+
+    var canRecompress: Bool {
+        guard stage != .unchanged, let output else { return false }
+        return stage == .restored || output.compressed != nil || output.alreadyCompressed
+    }
+}
+
+enum OutputMode: String, CaseIterable, Sendable {
+    case copy = "保留原图"
+    case overwrite = "原地覆盖"
+}
+
+struct ResultListAppend: Equatable, Sendable {
+    let firstRowID: URL
+    let firstRowIndex: Int
 }
 
 private func inBackground<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
@@ -37,28 +81,76 @@ private func inBackground<T: Sendable>(_ work: @escaping @Sendable () throws -> 
 
 @MainActor
 final class Workspace: ObservableObject {
-    @Published var rows: [Row] = []
+    @Published private(set) var rows: [Row] = []
+    @Published private(set) var pendingAppendScroll: ResultListAppend?
+    @Published private(set) var showingResults = false
     @Published var selection: Set<URL> = []
     @Published var preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .balanced {
         didSet { UserDefaults.standard.set(preset.rawValue, forKey: "preset") }
     }
+    @Published var outputMode = OutputMode(rawValue: UserDefaults.standard.string(forKey: "outputMode") ?? "") ?? .copy {
+        didSet { UserDefaults.standard.set(outputMode.rawValue, forKey: "outputMode") }
+    }
     @Published var activity: String?
-    @Published var progress = ""
+    @Published private(set) var compressionFeedback: CompressionFeedback?
     @Published var exporting = false
     @Published var notice = ""
+    @Published private(set) var exportNotice: WorkspaceNotice?
     @Published var showingExportReport = false
+    @Published private(set) var exportFailures: [ExportFailure] = []
+    var exportFailureTitle: String { "\(exportFailures.count) 张导出失败" }
+    @Published private var clearingBatch = false
+    @Published private var restoring = false
     private var task: Task<Void, Never>?
     private let cache = FileManager.default.temporaryDirectory.appendingPathComponent("Slimmer-" + UUID().uuidString)
     private var known: Set<URL> = []
+    private var knownResults = UserDefaults.standard.dictionary(forKey: "compressedFingerprints") as? [String: [Data]] ?? [:]
+    private var selectionAnchor: URL?
 
     deinit { try? FileManager.default.removeItem(at: cache) }
 
-    var ready: [Row] { rows.filter { $0.output != nil } }
-    var failures: Int { rows.filter { if case .failed = $0.stage { return true }; return false }.count }
-    var saved: Int { ready.reduce(0) { $0 + ($1.output.map { $0.originalSize - $0.resultSize } ?? 0) } }
-    var targets: [Row] { selection.isEmpty ? ready : ready.filter { selection.contains($0.id) } }
-    var busy: Bool { activity != nil || exporting }
-    var canRetry: Bool { failures > 0 || rows.contains { $0.stage == .cancelled } }
+    var targets: [Row] {
+        rows.filter { $0.output != nil && (selection.isEmpty || selection.contains($0.id)) }
+    }
+    private var awaitingExportReport: Bool { exportNotice != nil && !exportFailures.isEmpty }
+    var busy: Bool { activity != nil || exporting || clearingBatch || awaitingExportReport }
+    var canInspectResults: Bool { !clearingBatch && !restoring && !awaitingExportReport }
+    var canReturn: Bool { !clearingBatch && (!busy || task != nil) }
+    var canRestore: Bool {
+        !busy && rows.contains { selection.contains($0.id) && ($0.applied != nil || $0.output?.compressed != nil) }
+    }
+    var canRecompress: Bool {
+        !busy && rows.contains { selection.contains($0.id) && $0.canRecompress }
+    }
+    var canRemove: Bool { !busy && !selection.isEmpty }
+
+    func select(_ id: URL, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.shift), let selectionAnchor,
+           let first = rows.firstIndex(where: { $0.id == selectionAnchor }),
+           let last = rows.firstIndex(where: { $0.id == id }) {
+            let range = Set(rows[min(first, last)...max(first, last)].map(\.id))
+            selection = modifiers.contains(.command) ? selection.union(range) : range
+        } else if modifiers.contains(.command) {
+            if !selection.insert(id).inserted { selection.remove(id) }
+            selectionAnchor = id
+        } else if selection.contains(id) {
+            selection.remove(id)
+            if selection.isEmpty { selectionAnchor = nil }
+        } else {
+            selection = [id]
+            selectionAnchor = id
+        }
+    }
+
+    func clearSelection() {
+        selection = []
+        selectionAnchor = nil
+    }
+
+    func selectAll() {
+        selection = Set(rows.map(\.id))
+        selectionAnchor = rows.first?.id
+    }
 
     func chooseFiles() {
         guard !busy else { return }
@@ -71,99 +163,347 @@ final class Workspace: ObservableObject {
     }
 
     func add(_ urls: [URL]) {
-        guard !busy, !urls.isEmpty else { return }
+        guard !urls.isEmpty else { return }
+        importFiles { urls }
+    }
+
+    func add(_ droppedFiles: AsyncStream<(Int, URL)>) {
+        importFiles {
+            var files: [(Int, URL)] = []
+            for await file in droppedFiles { files.append(file) }
+            return files.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    private func importFiles(_ resolveURLs: @escaping () async -> [URL]) {
+        guard !busy else { return }
         notice = ""
-        progress = ""
+        exportNotice = nil
+        compressionFeedback = nil
         activity = "正在扫描文件"
         task = Task {
             defer { activity = nil; task = nil }
             do {
-                let inputs = try await inBackground { try Compression.discover(urls) }
+                let urls = await resolveURLs()
                 try Task.checkCancellation()
-                let start = rows.count
-                for input in inputs {
-                    let key = input.issue == nil ? input.url.resolvingSymlinksInPath() : input.url.standardizedFileURL
-                    if known.insert(key).inserted {
-                        rows.append(Row(input: input))
-                    }
-                }
-                guard rows.count > start else {
-                    notice = "没有新的文件可添加"
+                guard !urls.isEmpty else {
+                    compressionFeedback = .result(WorkspaceNotice(tone: .warning, title: "无有效文件", detail: "无法读取拖入的文件。"))
                     return
                 }
-                await process(Array(start..<rows.count))
+                let inputs = try await inBackground {
+                    try Compression.discover(urls).map { input in
+                        let size = try? input.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                        return (input, size)
+                    }
+                }
+                try Task.checkCancellation()
+                let start = rows.count
+                let additions = inputs.compactMap { input, size -> Row? in
+                    guard known.insert(sourceKey(input)).inserted else { return nil }
+                    return Row(input: input, sourceSize: size)
+                }
+                rows.append(contentsOf: additions)
+                showingResults = !rows.isEmpty
+                if start > 0, let first = additions.first {
+                    pendingAppendScroll = ResultListAppend(firstRowID: first.id, firstRowIndex: start)
+                }
+                let duplicates = inputs.count - additions.count
+                guard rows.count > start else {
+                    compressionFeedback = .result(CompressionBatchSummary(duplicates: duplicates).notice())
+                    return
+                }
+                await process(Array(start..<rows.count), duplicates: duplicates)
             } catch is CancellationError {
-                notice = "已取消导入"
+                if !clearingBatch {
+                    compressionFeedback = .result(WorkspaceNotice(tone: .warning, title: "压缩已取消", detail: "已取消导入。"))
+                }
             } catch {
-                notice = error.localizedDescription
+                if !clearingBatch {
+                    compressionFeedback = .result(WorkspaceNotice(tone: .failure, title: "压缩失败", detail: error.localizedDescription))
+                }
             }
         }
     }
 
-    func restart(onlyFailed: Bool) {
-        guard !busy else { return }
+    func recompressSelection() {
+        guard canRecompress else { return }
         let indices = rows.indices.filter {
-            guard onlyFailed else { return true }
-            if case .failed = rows[$0].stage { return true }
-            return rows[$0].stage == .cancelled
+            selection.contains(rows[$0].id) && rows[$0].canRecompress
         }
-        guard !indices.isEmpty else { return }
         notice = ""
-        progress = ""
+        exportNotice = nil
+        compressionFeedback = nil
         activity = "正在压缩"
+        for index in indices where rows[index].exportFailed {
+            rows[index].exportFailed = false
+        }
         task = Task {
             defer { activity = nil; task = nil }
-            await process(Array(indices))
+            await process(indices, recompressing: true)
         }
     }
 
-    private func process(_ indices: [Int]) async {
+    private func process(_ indices: [Int], recompressing: Bool = false, duplicates: Int = 0) async {
         activity = "正在压缩"
         let preset = self.preset
+        let mode = outputMode
         let cache = self.cache
-        progress = "0/\(indices.count)"
+        var fingerprints = Set(knownResults[preset.rawValue, default: []])
+        var newFingerprints: [Data] = []
+        var pendingResults: [Task<Void, Never>] = []
+        var summary = CompressionBatchSummary(duplicates: duplicates)
+        defer {
+            if !newFingerprints.isEmpty {
+                knownResults[preset.rawValue] = Array((knownResults[preset.rawValue, default: []] + newFingerprints).suffix(4_096))
+                UserDefaults.standard.set(knownResults, forKey: "compressedFingerprints")
+            }
+        }
+        compressionFeedback = .progress(CompressionProgress(total: indices.count))
         for (position, index) in indices.enumerated() {
             if Task.isCancelled {
                 if rows[index].output == nil { rows[index].stage = .cancelled }
+                summary.unfinished += 1
                 continue
             }
-            defer { progress = "\(position + 1)/\(indices.count)" }
+            defer {
+                // Reserve 100% until all results have finished publishing to the list.
+                if !Task.isCancelled, case .progress(var progress) = compressionFeedback {
+                    progress.completed = min(position + 1, progress.total - 1)
+                    compressionFeedback = .progress(progress)
+                }
+            }
             let previous = rows[index]
+            let loadingDeadline = ContinuousClock.now + .milliseconds(500)
             rows[index].stage = .running
+            rows[index].completion = nil
+            if previous.thumbnail == nil, previous.input.issue == nil {
+                rows[index].thumbnail = try? await inBackground {
+                    Compression.preview(previous.input.url, maxPixels: 96)
+                }
+            }
+
+            var candidate: Output?
             do {
-                let result = try await inBackground {
+                let priorResult = recompressing ? previous.output : nil
+                let known = recompressing ? [] : fingerprints
+                let output = try await inBackground {
                     try autoreleasepool {
-                        let output = try Compression.process(previous.input, preset: preset, cache: cache)
-                        return (output, Compression.preview(output.file, maxPixels: 96))
+                        try Compression.process(previous.input, preset: preset, cache: cache,
+                                                previous: priorResult, knownResults: known)
                     }
                 }
-                if let old = previous.output { try? FileManager.default.removeItem(at: old.original.deletingLastPathComponent()) }
-                rows[index].output = result.0
-                rows[index].thumbnail = result.1
-                rows[index].stage = result.0.compressed == nil ? .unchanged : .ready
-                rows[index].exportIssue = nil
+                candidate = output
+                try Task.checkCancellation()
+                if let priorResult, output.file == priorResult.file {
+                    rows[index].stage = .unchanged
+                    summary.minimum += 1
+                    continue
+                }
+                var applied = previous.applied
+                var writeIssue: String?
+                if mode == .overwrite, output.compressed != nil {
+                    do {
+                        let wrote = try await inBackground {
+                            try Task.checkCancellation()
+                            return try Compression.overwrite(previous.input, output: output, replacing: previous.applied)
+                        }
+                        if wrote || applied != nil { applied = output }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        writeIssue = error.localizedDescription
+                    }
+                }
+                let result = writeIssue == nil ? output : priorResult ?? output
+                if let compressed = result.compressed,
+                   mode == .copy || writeIssue == nil,
+                   let digest = try? await inBackground({ Data(SHA256.hash(data: try Data(contentsOf: compressed))) }),
+                   fingerprints.insert(digest).inserted {
+                    newFingerprints.append(digest)
+                }
+                let stage: Stage
+                if let writeIssue {
+                    stage = .failed("覆盖失败：\(writeIssue)")
+                    summary.failed += 1
+                } else if result.alreadyCompressed {
+                    stage = .skipped
+                    summary.skipped += 1
+                } else if result.compressed != nil {
+                    stage = .ready
+                    summary.recordSuccess(inputSize: priorResult?.resultSize ?? result.originalSize, resultSize: result.resultSize)
+                } else {
+                    stage = .unchanged
+                    summary.minimum += 1
+                }
+                let publish = { @MainActor [self, applied, writeIssue] in
+                    var row = rows[index]
+                    if row.output?.file != result.file { row.exportedURL = nil }
+                    row.output = result
+                    row.applied = applied
+                    row.writeIssue = writeIssue
+                    row.stage = stage
+                    if stage == .ready {
+                        row.completion = Row.Completion(date: Date(), inputSize: priorResult?.resultSize ?? result.originalSize)
+                    }
+                    rows[index] = row
+                    removeCache(for: [previous.output, previous.applied, output], keeping: [result, applied])
+                }
+                if stage == .ready, ContinuousClock.now < loadingDeadline {
+                    // Publish the finished row later while the batch processes the next file.
+                    pendingResults.append(Task {
+                        try? await Task.sleep(until: loadingDeadline, clock: .continuous)
+                        publish()
+                    })
+                } else {
+                    publish()
+                }
             } catch is CancellationError {
+                removeCache(for: [candidate], keeping: [previous.output, previous.applied])
                 rows[index].stage = previous.output == nil ? .cancelled : previous.stage
+                summary.unfinished += 1
             } catch {
-                rows[index].stage = .failed(error.localizedDescription)
+                removeCache(for: [candidate], keeping: [previous.output, previous.applied])
+                if (error as? FileIssue)?.unsupportedFormat == true {
+                    rows[index].stage = .unsupportedFormat(error.localizedDescription)
+                    summary.unsupported += 1
+                } else {
+                    rows[index].stage = .failed(error.localizedDescription)
+                    summary.failed += 1
+                }
             }
         }
-        if Task.isCancelled { notice = "已取消，已完成的结果仍可导出" }
+        for result in pendingResults { await result.value }
+        if !clearingBatch { compressionFeedback = .result(summary.notice(cancelled: Task.isCancelled)) }
     }
 
-    func cancel() { task?.cancel() }
+    func cancel() {
+        guard let task, !task.isCancelled else { return }
+        if case .progress(var progress) = compressionFeedback {
+            progress.cancelling = true
+            compressionFeedback = .progress(progress)
+        }
+        task.cancel()
+    }
 
-    func clear() {
-        guard !busy else { return }
+    func dismissFeedback(_ id: UUID) {
+        if case .result(let notice) = compressionFeedback, notice.id == id { compressionFeedback = nil }
+        if exportNotice?.id == id {
+            exportNotice = nil
+            showingExportReport = !exportFailures.isEmpty
+        }
+    }
+
+    func consumeAppendScroll(_ append: ResultListAppend) -> Bool {
+        guard pendingAppendScroll == append else { return false }
+        pendingAppendScroll = nil
+        return true
+    }
+
+    func returnToStart() {
+        guard canReturn else { return }
+        if let task {
+            clearingBatch = true
+            task.cancel()
+            Task {
+                await task.value
+                clearBatch()
+                clearingBatch = false
+            }
+        } else {
+            clearBatch()
+        }
+    }
+
+    private func clearBatch() {
+        pendingAppendScroll = nil
         rows.removeAll()
-        selection.removeAll()
         known.removeAll()
+        clearSelection()
+        compressionFeedback = nil
         notice = ""
+        exportNotice = nil
+        showingExportReport = false
+        exportFailures = []
+        showingResults = false
         try? FileManager.default.removeItem(at: cache)
     }
 
+    func removeSelection() {
+        guard canRemove else { return }
+        pendingAppendScroll = nil
+        for row in rows where selection.contains(row.id) {
+            known.remove(sourceKey(row.input))
+            removeCache(for: [row.output, row.applied])
+        }
+        rows.removeAll { selection.contains($0.id) }
+        clearSelection()
+        if rows.isEmpty { showingResults = false }
+    }
+
+    func restoreSelection() {
+        guard canRestore else { return }
+        let indices = rows.indices.filter { selection.contains(rows[$0].id) }
+        restoring = true
+        activity = "正在恢复"
+        compressionFeedback = nil
+        notice = ""
+        Task {
+            defer { restoring = false; activity = nil }
+            for index in indices {
+                guard let original = rows[index].applied ?? rows[index].output,
+                      original.compressed != nil else { continue }
+                if rows[index].exportFailed { rows[index].exportFailed = false }
+                let row = rows[index]
+                do {
+                    if let applied = row.applied {
+                        try await inBackground { try Compression.restore(row.input, from: applied) }
+                    }
+                    let uncompressed = Output(original: original.original, compressed: nil,
+                                              originalSize: original.originalSize, resultSize: original.originalSize,
+                                              pngMethod: nil)
+                    removeCache(for: [row.output, row.applied], keeping: [uncompressed])
+                    if let compressed = original.compressed { try? FileManager.default.removeItem(at: compressed) }
+                    let previousSize = row.output?.resultSize ?? original.resultSize
+                    var restored = row
+                    restored.output = uncompressed
+                    restored.applied = nil
+                    restored.stage = .restored
+                    restored.completion = previousSize < uncompressed.resultSize
+                        ? Row.Completion(date: Date(), inputSize: previousSize) : nil
+                    restored.writeIssue = nil
+                    restored.exportedURL = nil
+                    rows[index] = restored
+                } catch {
+                    rows[index].writeIssue = "恢复失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func sourceKey(_ input: Input) -> URL {
+        input.issue == nil ? input.url.resolvingSymlinksInPath() : input.url.standardizedFileURL
+    }
+
+    private func removeCache(for outputs: [Output?], keeping kept: [Output?] = []) {
+        let retained = Set(kept.compactMap { $0?.original.deletingLastPathComponent() })
+        for directory in Set(outputs.compactMap({ $0?.original.deletingLastPathComponent() })).subtracting(retained) {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    func reveal(_ id: URL) {
+        guard canInspectResults, let row = rows.first(where: { $0.id == id }),
+              let target = row.revealTarget(in: outputMode) else { return }
+        guard (try? target.url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else {
+            notice = "文件已移动或删除"
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([target.url])
+    }
+
     func export() {
-        guard !busy, !targets.isEmpty else { return }
+        guard outputMode == .copy, !busy, !targets.isEmpty else { return }
+        let work = targets
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -171,28 +511,58 @@ final class Workspace: ObservableObject {
         panel.prompt = "导出到此处"
         panel.directoryURL = UserDefaults.standard.url(forKey: "exportDirectory")
         guard panel.runModal() == .OK, let directory = panel.url else { return }
+        compressionFeedback = nil
+        exportNotice = nil
         UserDefaults.standard.set(directory, forKey: "exportDirectory")
-        let work = targets
         exporting = true
         notice = ""
         Task {
             var succeeded = 0
-            var errors: [String] = []
+            var failures: [ExportFailure] = []
             for row in work {
                 guard let output = row.output, let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
                 do {
-                    try await inBackground { try Compression.export(row.input, output: output, to: directory) }
-                    rows[index].exportIssue = nil
+                    let destination = try await inBackground {
+                        try Compression.export(row.input, output: output, to: directory)
+                    }
+                    rows[index].exportedURL = destination
+                    rows[index].exportFailed = false
                     succeeded += 1
                 } catch {
-                    rows[index].exportIssue = error.localizedDescription
-                    errors.append("\(row.input.url.lastPathComponent)  \(error.localizedDescription)")
+                    rows[index].exportFailed = true
+                    failures.append(ExportFailure(file: row.input.url, reason: exportFailureReason(error)))
                 }
             }
-            notice = "已导出 \(succeeded) 张" + (errors.isEmpty ? "" : "，\(errors.count) 张导出失败")
-            showingExportReport = !errors.isEmpty
+            exportFailures = failures
+            exportNotice = WorkspaceNotice.exportResult(succeeded: succeeded, failed: failures.count)
             exporting = false
         }
+    }
+
+    private func exportFailureReason(_ error: Error) -> String {
+        if let issue = error as? FileIssue { return issue.message }
+        let failure = error as NSError
+        if failure.domain == NSCocoaErrorDomain {
+            switch failure.code {
+            case NSFileWriteNoPermissionError:
+                return "没有权限写入所选文件夹。"
+            case NSFileReadNoPermissionError:
+                return "没有权限读取待导出的文件。"
+            case NSFileWriteVolumeReadOnlyError:
+                return "目标磁盘为只读，无法写入。"
+            case NSFileWriteOutOfSpaceError:
+                return "目标磁盘空间不足。"
+            case NSFileReadNoSuchFileError:
+                return "找不到待导出的文件。"
+            case NSFileNoSuchFileError:
+                return "导出所需的文件或文件夹已不存在。"
+            case NSFileWriteInvalidFileNameError:
+                return "目标位置不支持此文件名。"
+            default:
+                break
+            }
+        }
+        return "无法将文件写入所选位置（错误代码 \(failure.code)）。"
     }
 }
 
@@ -208,9 +578,10 @@ struct Slimmer: App {
     var body: some Scene {
         Window("Slimmer", id: "main") {
             WorkspaceView(workspace: workspace)
-                .frame(minWidth: 780, minHeight: 490)
+                .frame(minWidth: 720, minHeight: 450)
         }
-        .defaultSize(width: 980, height: 620)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 920, height: 600)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("添加文件…", action: workspace.chooseFiles)
@@ -218,7 +589,16 @@ struct Slimmer: App {
                     .disabled(workspace.busy)
                 Button("导出…", action: workspace.export)
                     .keyboardShortcut("e")
-                    .disabled(workspace.busy || workspace.targets.isEmpty)
+                    .disabled(!workspace.showingResults || workspace.outputMode != .copy || workspace.busy || workspace.targets.isEmpty)
+                Button("取消压缩", action: workspace.cancel)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(workspace.activity == nil)
+            }
+            CommandGroup(after: .pasteboard) {
+                Button("选择全部图片", action: workspace.selectAll)
+                    .disabled(!workspace.showingResults)
+                Button("删除所选记录", action: workspace.removeSelection)
+                    .disabled(!workspace.showingResults || !workspace.canRemove)
             }
         }
     }
@@ -226,207 +606,116 @@ struct Slimmer: App {
 
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
-    @State private var emptyPointer: CGPoint?
-    @State private var bloubCenter: CGPoint?
-    private let emptySpace = "Slimmer.empty"
-    @State private var dropTarget = false
+    @State private var dropLocation: CGPoint?
     @State private var compared: Row?
-    private let accent = Color(red: 0.17, green: 0.34, blue: 0.78)
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            if workspace.rows.isEmpty { emptyState } else { results }
-            Divider()
-            footer
-        }
-        .tint(accent)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .overlay {
-            if dropTarget {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(accent, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
-                    .padding(7).allowsHitTesting(false)
-            }
-        }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !workspace.busy else { return false }
-            let files = urls.filter(\.isFileURL)
-            workspace.add(files)
-            return !files.isEmpty
-        } isTargeted: { dropTarget = $0 && !workspace.busy }
-        .sheet(item: $compared) { row in ComparisonView(row: row) }
-        .sheet(isPresented: $workspace.showingExportReport) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(workspace.notice).font(.headline)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(workspace.rows.filter { $0.exportIssue != nil }) { row in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.input.url.lastPathComponent).fontWeight(.medium)
-                                Text(row.exportIssue ?? "").foregroundStyle(.secondary)
-                            }
-                        }
+        GeometryReader { geometry in
+            ZStack(alignment: .topTrailing) {
+                Palette.canvas
+                if workspace.showingResults {
+                    CompressionResults(workspace: workspace) { compared = $0 }
+                } else {
+                    ZStack(alignment: .topTrailing) {
+                        emptyState
+                        WorkspaceMenus(workspace: workspace)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .tooltipLayer()
                 }
-                Button("完成") { workspace.showingExportReport = false }.keyboardShortcut(.defaultAction)
+                if let dropLocation, !workspace.busy {
+                    FileDropFeedback(location: dropLocation, size: geometry.size)
+                }
             }
-            .padding(24).frame(width: 460, height: 320)
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 14) {
-            Button(action: workspace.chooseFiles) { Label("添加文件", systemImage: "plus") }
-                .disabled(workspace.busy)
-            Spacer()
-            Picker("压缩模式", selection: $workspace.preset) {
-                ForEach(Preset.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .fixedSize().disabled(workspace.busy)
-            .onChange(of: workspace.preset) { _, _ in workspace.restart(onlyFailed: false) }
-            if workspace.activity != nil {
-                Button("取消", action: workspace.cancel)
-            } else {
-                Button("清空", action: workspace.clear).disabled(workspace.busy || workspace.rows.isEmpty)
+            .onDrop(of: [.fileURL], delegate: WorkspaceFileDrop(
+                location: $dropLocation, size: geometry.size,
+                canDrop: { !workspace.busy }, accept: workspace.add
+            ))
+            .overlay(alignment: .bottom) {
+                WorkspaceFeedbackPresentation(
+                    feedback: workspace.exportNotice.map(CompressionFeedback.result) ?? workspace.compressionFeedback,
+                    resultDuration: workspace.exportNotice == nil ? .seconds(3) : .milliseconds(1_500),
+                    cancel: workspace.cancel, dismiss: workspace.dismissFeedback
+                )
             }
         }
-        .padding(.horizontal, 24).padding(.vertical, 14)
+        .ignoresSafeArea(.container, edges: .top)
+        .tint(Palette.primary)
+        .background { WorkspaceWindow() }
+        .preferredColorScheme(.light)
+        .onChange(of: workspace.busy) { _, busy in
+            if busy { dropLocation = nil }
+        }
+        .onChange(of: workspace.showingResults) {
+            dropLocation = nil
+        }
+        .task(id: dropLocation != nil) {
+            // SwiftUI can omit an exit callback when a drag ends without a drop.
+            while dropLocation != nil, !Task.isCancelled {
+                if NSEvent.pressedMouseButtons == 0 {
+                    dropLocation = nil
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(33))
+            }
+        }
+        .sheet(item: $compared) { row in
+            ComparisonView(row: row)
+                .presentationBackground(Palette.canvas)
+        }
+        .sheet(isPresented: $workspace.showingExportReport) {
+            ExportFailureReport(title: workspace.exportFailureTitle, failures: workspace.exportFailures) {
+                workspace.showingExportReport = false
+            }
+        }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            BloubPlaceholder(color: accent, isDropTarget: dropTarget, gaze: bloubGaze)
-                .onGeometryChange(for: CGPoint.self) { geometry in
-                    let frame = geometry.frame(in: .named(emptySpace))
-                    return CGPoint(x: frame.midX, y: frame.midY)
-                } action: { center in
-                    bloubCenter = center
-                }
-            Text("拖入图片或文件夹").font(.system(size: 29, weight: .semibold))
-            Text("JPEG、PNG、静态 WebP、GIF").foregroundStyle(.secondary)
-            Button("选择文件…", action: workspace.chooseFiles)
-                .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(workspace.busy)
-                .padding(.top, 7)
+        VStack(spacing: 32) {
+            VStack(spacing: 8) {
+                Text("拖入图片或文件夹，轻松瘦身不翻车")
+                    .font(.custom("PingFangSC-Medium", size: 24))
+                    .foregroundStyle(Palette.primary)
+                    .frame(height: 34)
+                Text("JPEG / PNG / GIF / WebP ...")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Palette.secondary)
+                    .frame(height: 17)
+            }
+            Button(action: workspace.chooseFiles) {
+                Text("添加文件")
+                    .font(.custom("PingFangSC-Regular", size: 16))
+                    .foregroundStyle(.white)
+                    .frame(width: 232, height: 56)
+            }
+            .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 28, showsShadow: false))
+            .disabled(workspace.busy)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .coordinateSpace(name: emptySpace)
-        .onContinuousHover(coordinateSpace: .named(emptySpace)) { phase in
-            switch phase {
-            case .active(let location): emptyPointer = location
-            case .ended: emptyPointer = nil
-            }
-        }
-        .onDisappear { emptyPointer = nil }
-
-    }
-
-    private var bloubGaze: CGSize {
-        guard let pointer = emptyPointer, let center = bloubCenter else { return .zero }
-        let x = pointer.x - center.x
-        let y = pointer.y - center.y
-        let distance = max(95, hypot(x, y))
-        return CGSize(width: x / distance, height: y / distance)
-    }
-
-    private var results: some View {
-        Table(workspace.rows, selection: $workspace.selection) {
-            TableColumn("文件") { row in
-                HStack(spacing: 9) {
-                    Button { compared = row } label: {
-                        Group {
-                            if let thumbnail = row.thumbnail {
-                                Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
-                            } else {
-                                Image(systemName: "photo").foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(width: 34, height: 27)
+        .overlay(alignment: .bottomLeading) {
+            VStack(alignment: .leading, spacing: 6) {
+                if let activity = workspace.activity {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(activity)
+                        Button("取消", action: workspace.cancel)
                     }
-                    .buttonStyle(.plain).disabled(row.output == nil || workspace.busy)
-                    .accessibilityLabel("对比 \(row.input.url.lastPathComponent)")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.input.url.lastPathComponent).lineLimit(1)
-                        if !row.input.folders.isEmpty {
-                            Text(row.input.folders.joined(separator: "/"))
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                }
-                .padding(.vertical, 3).help(row.input.url.path)
-            }
-            .width(min: 200, ideal: 320)
-            TableColumn("原始大小") { row in size(row.output?.originalSize) }.width(86)
-            TableColumn("结果大小") { row in size(row.output?.resultSize) }.width(86)
-            TableColumn("节省") { row in
-                if let output = row.output {
-                    Text((1 - Double(output.resultSize) / Double(output.originalSize)).formatted(.percent.precision(.fractionLength(0...1))))
-                        .monospacedDigit()
-                } else { Text("—").foregroundStyle(.secondary) }
-            }.width(55)
-            TableColumn("状态") { row in
-                if case let .failed(message) = row.stage {
-                    Label(message, systemImage: "exclamationmark.circle")
-                        .lineLimit(1).foregroundStyle(.orange).help(message)
-                } else if let issue = row.exportIssue {
-                    Label("导出失败", systemImage: "exclamationmark.circle").foregroundStyle(.orange).help(issue)
-                } else {
-                    let label = row.stage == .ready
-                        ? (row.output?.pngMethod?.label ?? row.stage.label)
-                        : row.stage.label
-                    Text(label).foregroundStyle(row.stage == .ready ? accent : .secondary)
-                        .help(row.stage == .unchanged ? "当前模式未生成更小的文件，导出时使用原图。" : label)
-                }
-            }.width(min: 135, ideal: 170)
-        }
-    }
-
-    private func size(_ bytes: Int?) -> some View {
-        Text(bytes.map(fileSize) ?? "—").monospacedDigit()
-    }
-
-    private var footer: some View {
-        HStack(spacing: 12) {
-            if workspace.busy { ProgressView().controlSize(.small) }
-            VStack(alignment: .leading, spacing: 3) {
-                if workspace.exporting {
-                    Text("正在导出")
-                } else if let activity = workspace.activity {
-                    Text("\(activity)  \(workspace.progress)").monospacedDigit()
                 } else if !workspace.notice.isEmpty {
                     Text(workspace.notice)
-                } else if workspace.rows.isEmpty {
-                    Text("本地处理，保留原图")
                 }
-                if !workspace.rows.isEmpty {
-                    Text("\(workspace.ready.count) / \(workspace.rows.count) 张可导出   ·   节省 \(fileSize(workspace.saved))   ·   \(workspace.failures) 项异常")
-                        .foregroundStyle(.secondary).monospacedDigit()
-                }
+                outputModeLabel
             }
-            .font(.callout)
-            Spacer()
-            if workspace.preset != .compact && workspace.rows.contains(where: {
-                $0.stage == .unchanged && ["jpg", "jpeg"].contains($0.input.url.pathExtension.lowercased())
-            }) {
-                Button("试用更小体积") { workspace.preset = .compact }
-                    .disabled(workspace.busy)
-                    .help("切换压缩模式并重新处理全部图片")
-            }
-            if workspace.canRetry {
-                Button("重试", action: { workspace.restart(onlyFailed: true) }).disabled(workspace.busy)
-            }
-            if workspace.selection.count == 1 {
-                Button("对比") { compared = workspace.targets.first }.disabled(workspace.targets.isEmpty || workspace.busy)
-            }
-            Button(workspace.selection.isEmpty ? "导出全部" : "导出所选", action: workspace.export)
-                .buttonStyle(.borderedProminent)
-                .disabled(workspace.busy || workspace.targets.isEmpty)
+            .font(.custom("PingFangSC-Regular", size: 12))
+            .foregroundStyle(Palette.secondary)
+            .padding([.leading, .bottom], 12)
         }
-        .padding(.horizontal, 24).padding(.vertical, 13)
     }
-}
 
+    private var outputModeLabel: some View {
+        Text(workspace.outputMode.rawValue)
+            .font(.custom("PingFangSC-Regular", size: 12))
+            .foregroundStyle(Palette.secondary)
+            .frame(height: 16)
+            .accessibilityLabel("输出模式：\(workspace.outputMode.rawValue)")
+    }
+
+}
