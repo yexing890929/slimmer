@@ -25,6 +25,13 @@ enum Preset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var heicSettings: (qualities: [Double], savingPercent: Int, savingBytes: Int, imagePSNR: Double, tilePSNR: Double) {
+        switch self {
+        case .quality: ([quality, 0.90, 0.87, 0.82, 0.74, 0.70], 2, 4_096, 46, 40)
+        case .balanced: ([quality, 0.78, 0.74, 0.70], 3, 4_096, 43.5, 38)
+        case .compact: ([quality, 0.62, 0.55, 0.48, 0.42], 1, 1, 42, 36)
+        }
+    }
 }
 
 struct FileIssue: LocalizedError {
@@ -57,6 +64,10 @@ struct Output: Sendable {
 }
 
 enum Compression {
+    private static let unsupportedImageFormat = FileIssue(
+        "仅支持 JPEG、PNG、静态 WebP、GIF 和静态 HEIC", unsupportedFormat: true
+    )
+
     static func discover(_ urls: [URL]) throws -> [Input] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         var inputs: [Input] = []
@@ -118,17 +129,25 @@ enum Compression {
         let bytes = try Data(contentsOf: previous?.file ?? input.url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String? else {
-            let expectedImage = ["jpg", "jpeg", "jpe", "png", "webp", "gif"].contains(input.url.pathExtension.lowercased())
-            throw expectedImage ? FileIssue.unreadableImage
-                : FileIssue("仅支持 JPEG、PNG、静态 WebP 和 GIF", unsupportedFormat: true)
+            let expectedImage = ["jpg", "jpeg", "jpe", "png", "webp", "gif", "heic"]
+                .contains(input.url.pathExtension.lowercased())
+            throw expectedImage ? FileIssue.unreadableImage : unsupportedImageFormat
         }
-        guard [UTType.jpeg.identifier, UTType.png.identifier, UTType.webP.identifier, UTType.gif.identifier].contains(identifier) else {
-            throw FileIssue("仅支持 JPEG、PNG、静态 WebP 和 GIF", unsupportedFormat: true)
+        guard [UTType.jpeg, .png, .webP, .gif, .heic].contains(where: { $0.identifier == identifier }) else {
+            throw unsupportedImageFormat
         }
         let isGIF = identifier == UTType.gif.identifier
+        let isHEIC = identifier == UTType.heic.identifier
+        let frameCount = CGImageSourceGetCount(source)
+        if isHEIC {
+            guard frameCount > 0 else { throw FileIssue.unreadableImage }
+            guard frameCount == 1 else {
+                throw FileIssue("HEIC 仅支持单张静态图片", unsupportedFormat: true)
+            }
+        }
         let animatedWebP = identifier == UTType.webP.identifier && bytes.count >= 30 &&
             bytes[12..<16].elementsEqual("VP8X".utf8) && (bytes[20] & 0x02) != 0
-        guard !animatedWebP, isGIF || CGImageSourceGetCount(source) == 1 else {
+        guard !animatedWebP, isGIF || frameCount == 1 else {
             throw FileIssue("动图压缩目前仅支持 GIF", unsupportedFormat: true)
         }
         guard CGImageSourceGetStatus(source) == .statusComplete,
@@ -154,6 +173,8 @@ enum Compression {
             encoded = orientation == 1 ? try webP(image, originalSize: bytes.count, preset: preset) : bytes
         } else if identifier == UTType.jpeg.identifier {
             encoded = try jpeg(image, original: bytes, orientation: orientation, preset: preset)
+        } else if isHEIC {
+            encoded = try heic(source, original: bytes, properties: properties, preset: preset)
         } else {
             let result = try PNGCompression.optimize(bytes, image: image, properties: properties, preset: preset, tools: tools)
             encoded = result.bytes
@@ -181,6 +202,116 @@ enum Compression {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
+    }
+
+    private static func heic(_ source: CGImageSource, original: Data, properties: [CFString: Any],
+                             preset: Preset) throws -> Data {
+        // Re-encoding the primary image alone can lose portrait and depth data.
+        let portraitTypes = [
+            kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity,
+            kCGImageAuxiliaryDataTypePortraitEffectsMatte,
+            kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
+            kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
+            kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte,
+            kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
+            kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte
+        ]
+        guard !portraitTypes.contains(where: { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }) else {
+            return original
+        }
+        var gainMapTypes = [kCGImageAuxiliaryDataTypeHDRGainMap]
+        if #available(macOS 15, *) { gainMapTypes.append(kCGImageAuxiliaryDataTypeISOGainMap) }
+        let gainMaps = gainMapTypes.filter { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }
+
+        let keys = [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight, kCGImagePropertyDepth,
+                    kCGImagePropertyOrientation, kCGImagePropertyHasAlpha]
+        let settings = preset.heicSettings
+        let minimumSaving = max(settings.savingBytes, original.count * settings.savingPercent / 100)
+        let maximumSize = original.count - minimumSaving
+        guard maximumSize > 0 else { return original }
+        var reference: CGContext?
+        var smallest: Data?
+        for quality in settings.qualities {
+            try Task.checkCancellation()
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else {
+                throw FileIssue("HEIC 编码器不可用")
+            }
+            CGImageDestinationAddImageFromSource(destination, source, 0, [
+                kCGImageDestinationLossyCompressionQuality: quality,
+                kCGImageDestinationPreserveGainMap: true
+            ] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw FileIssue("HEIC 压缩失败") }
+            try Task.checkCancellation()
+            guard data.length <= maximumSize, data.length < (smallest?.count ?? original.count) else { continue }
+            let result = data as Data
+            guard let output = CGImageSourceCreateWithData(result as CFData, nil),
+                  CGImageSourceGetType(output) as String? == UTType.heic.identifier,
+                  CGImageSourceGetCount(output) == 1, CGImageSourceGetStatus(output) == .statusComplete,
+                  let outputProperties = CGImageSourceCopyPropertiesAtIndex(output, 0, nil) as? [CFString: Any] else {
+                throw FileIssue("无法读取压缩后的 HEIC")
+            }
+            guard keys.allSatisfy({ key in
+                let defaultValue = key == kCGImagePropertyOrientation ? 1 : 0
+                return ((properties[key] as? NSNumber)?.intValue ?? defaultValue)
+                    == ((outputProperties[key] as? NSNumber)?.intValue ?? defaultValue)
+            }), gainMaps.allSatisfy({ CGImageSourceCopyAuxiliaryDataInfoAtIndex(output, 0, $0) != nil }) else {
+                continue
+            }
+            if reference == nil {
+                guard let preview = heicQualityPreview(source) else { return original }
+                reference = try rgbaContext(preview)
+            }
+            guard let reference, let preview = heicQualityPreview(output),
+                  try preservesHEICQuality(reference, candidate: rgbaContext(preview),
+                                           imagePSNR: settings.imagePSNR, tilePSNR: settings.tilePSNR) else {
+                continue
+            }
+            smallest = result
+        }
+        return smallest ?? original
+    }
+
+    private static func heicQualityPreview(_ source: CGImageSource) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2_048
+        ] as CFDictionary)
+    }
+
+    private static func preservesHEICQuality(_ reference: CGContext, candidate: CGContext,
+                                             imagePSNR: Double, tilePSNR: Double) throws -> Bool {
+        let width = reference.width
+        let height = reference.height
+        guard candidate.width == width, candidate.height == height else { return false }
+        let before = reference.data!.assumingMemoryBound(to: UInt8.self)
+        let after = candidate.data!.assumingMemoryBound(to: UInt8.self)
+        defer { withExtendedLifetime((reference, candidate)) {} }
+
+        // Check small regions as well as the whole image so local changes cannot be averaged away.
+        let tileSize = 64
+        let maximumTileError = 255.0 * 255 / pow(10, tilePSNR / 10)
+        let maximumImageError = 255.0 * 255 / pow(10, imagePSNR / 10)
+        var totalError = 0
+        for y in stride(from: 0, to: height, by: tileSize) {
+            try Task.checkCancellation()
+            let endY = min(y + tileSize, height)
+            for x in stride(from: 0, to: width, by: tileSize) {
+                let endX = min(x + tileSize, width)
+                var tileError = 0
+                for row in y..<endY {
+                    for offset in (row * width + x) * 4..<(row * width + endX) * 4 {
+                        let difference = Int(before[offset]) - Int(after[offset])
+                        tileError += difference * difference
+                    }
+                }
+                let colorSamples = (endX - x) * (endY - y) * 3
+                // Penalize alpha differences without diluting RGB error for opaque images.
+                guard Double(tileError) <= maximumTileError * Double(colorSamples) else { return false }
+                totalError += tileError
+            }
+        }
+        return Double(totalError) <= maximumImageError * Double(width * height * 3)
     }
 
     private static func gif(_ bytes: Data, encoder: URL?, preset: Preset) throws -> Data {

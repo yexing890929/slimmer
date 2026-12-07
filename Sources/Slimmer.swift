@@ -676,7 +676,7 @@ struct WorkspaceView: View {
                     .font(.custom("PingFangSC-Medium", size: 24))
                     .foregroundStyle(Palette.primary)
                     .frame(height: 34)
-                Text("JPEG / PNG / GIF / WebP ...")
+                Text("JPEG / PNG / GIF / WebP / HEIC")
                     .font(.system(size: 14))
                     .foregroundStyle(Palette.secondary)
                     .frame(height: 17)
