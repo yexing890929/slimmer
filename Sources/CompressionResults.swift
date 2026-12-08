@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum ResultIcon: String, CaseIterable {
-    case clear, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, compare, reveal
+    case clear, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, up, compare, reveal
 
     private var fileExtension: String {
         switch self {
@@ -89,13 +89,16 @@ struct CompressionResults: View {
                 }
                 // Keep the last row reachable above the bottom controls.
                 Color.clear.frame(height: toolbarClearance - rowSpacing)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: workspace.clearSelection)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, windowInset)
-            // Every row has a fixed height. Give AppKit the final content size before lazy rows appear.
-            .frame(height: contentHeight, alignment: .top)
+            // Fill the viewport when the rows are short and keep the full scroll extent otherwise.
+            .containerRelativeFrame(.vertical, alignment: .top) { viewportHeight, _ in
+                max(contentHeight, viewportHeight)
+            }
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture(perform: workspace.clearSelection)
+            }
             .background {
                 ResultAppendScroll(append: workspace.pendingAppendScroll, rowStride: rowStride,
                                    rowHeight: rowHeight, contentHeight: contentHeight,
@@ -129,7 +132,7 @@ struct CompressionResults: View {
 
             Spacer()
 
-            if workspace.outputMode == .copy {
+            if workspace.showsExport {
                 Button(action: workspace.export) {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(exportTitle)
@@ -154,7 +157,7 @@ struct CompressionResults: View {
                 .disabled(!canExport)
             }
         }
-        .overlay(alignment: workspace.outputMode == .overwrite ? .trailing : .center) {
+        .overlay(alignment: workspace.showsExport ? .center : .trailing) {
             HStack(spacing: 8) {
                 editor
                 Button(action: workspace.chooseFiles) {
@@ -330,6 +333,13 @@ private struct CompressionResultRow: View {
         if case let .unsupportedFormat(detail) = row.stage { return detail }
         return nil
     }
+    private var rowHint: String? {
+        if let detail = unsupportedFormatDetail { return detail }
+        if let issue = row.writeIssue { return issue.reason }
+        if case let .failed(message) = row.stage { return message }
+        guard row.output?.convertedTo != nil, let savingsRatio, savingsRatio < 0 else { return nil }
+        return "转换后的文件大小取决于目标格式、图片内容和压缩设置。"
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -347,7 +357,13 @@ private struct CompressionResultRow: View {
                 shape.fill(Palette.compressionSuccess.opacity(showCompletion ? 0.1 : 0))
             }
         }
-        .onHover { hovering = $0 }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active: hovering = true
+            case .ended: hovering = false
+            }
+        }
+        .hoverTooltip(rowHint, isHovered: hovering)
         .task(id: row.completion?.date) {
             showCompletion = false
             guard !reduceMotion, row.stage == .ready, let finishedAt = row.completion?.date,
@@ -373,11 +389,29 @@ private struct CompressionResultRow: View {
                 statusIcon
                     .frame(width: 16, height: 16)
                 thumbnail
-                Text(row.input.url.lastPathComponent)
-                    .font(.system(size: 14, weight: .regular))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    Text(displayName)
+                        .font(.system(size: 14, weight: .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let (from, to) = formatChange {
+                        HStack(spacing: 2) {
+                            Text(from.rawValue)
+                            ImportArtwork.tagArrow.view().rotationEffect(.degrees(90))
+                                .frame(width: 8, height: 16)
+                            Text(to.rawValue)
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.compressionSuccess)
+                        .padding(.horizontal, 4)
+                        .frame(height: 18)
+                        .background(Palette.compressionSuccess.opacity(0.20), in: .rect(cornerRadius: 4))
+                        .fixedSize()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(from.rawValue) 转为 \(to.rawValue)")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
                     HStack(spacing: savingsRatio == nil ? 20 : 6) {
                         sizeReadout
@@ -401,11 +435,11 @@ private struct CompressionResultRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(canCompare ? "双击对比原图和压缩结果" : "")
+        .accessibilityHint([rowHint, canCompare ? "双击对比原图和压缩结果" : nil]
+            .compactMap { $0 }.joined(separator: " "))
         .contextMenu {
             Button("对比原图和结果", action: compare).disabled(!canCompare)
         }
-        .hoverTooltip(tooltip)
     }
 
     private var rowActions: some View {
@@ -446,13 +480,6 @@ private struct CompressionResultRow: View {
         } else {
             Text("—")
         }
-    }
-
-    private var tooltip: String? {
-        guard unsupportedFormatDetail == nil else { return nil }
-        if let issue = row.writeIssue { return issue }
-        if case let .failed(message) = row.stage { return message }
-        return nil
     }
 
     private var thumbnail: some View {
@@ -500,33 +527,62 @@ private struct CompressionResultRow: View {
     @ViewBuilder
     private var status: some View {
         if let detail = unsupportedFormatDetail {
-            Text(row.stage.label)
+            Text(detail == "暂不支持动图转换" ? detail : row.stage.label)
                 .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.failure)
-                .contentShape(Rectangle())
-                .hoverTooltip(detail)
-                .accessibilityHint(detail)
+        } else if let issue = row.writeIssue {
+            Text(issue.operation.rawValue)
+                .foregroundStyle(Palette.failure)
         } else if case let .failed(message) = row.stage {
             let unreadableImage = message == FileIssue.unreadableImage.message
-            Text(message)
+            let conversionFailed = row.conversionTarget != nil && !unreadableImage
+            let invalidDimensions = message == FileIssue.invalidImageDimensions.message
+            Text(conversionFailed ? "转换失败" : message)
                 .font(unreadableImage ? .custom("PingFangSC-Regular", size: 14) : .system(size: 14, weight: .regular))
-                .foregroundStyle(unreadableImage ? Palette.failure : Palette.secondary)
-                .lineLimit(1).truncationMode(.tail).frame(maxWidth: 240, alignment: .trailing)
-        } else if row.writeIssue != nil && row.stage != .unchanged {
-            Text("写入失败").foregroundStyle(Palette.secondary)
-        } else if let savingsRatio {
-            let percentage = savingsRatio.formatted(.percent.precision(.fractionLength(0)))
+                .foregroundStyle(unreadableImage || conversionFailed || invalidDimensions ? Palette.failure : Palette.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 240, alignment: .trailing)
+        } else if let savingsRatio, savingsRatio != 0 {
+            let percentage = abs(savingsRatio).formatted(.percent.precision(.fractionLength(0)))
+            let color = savingsRatio > 0 ? Palette.compressionSuccess : Palette.failure
             HStack(spacing: 0) {
                 Text(percentage)
                     .font(.system(size: 14, weight: .regular))
-                ResultIcon.down.view(tint: Palette.compressionSuccess)
+                (savingsRatio > 0 ? ResultIcon.down : .up).view(tint: color)
             }
-            .foregroundStyle(Palette.compressionSuccess)
-            .accessibilityLabel("已压缩，节省 \(percentage)")
+            .foregroundStyle(color)
+            .accessibilityLabel(savingsRatio > 0 ? "节省 \(percentage)" : "体积增加 \(percentage)")
         } else {
-            Text(row.stage.label)
+            let label = if savingsRatio == 0 {
+                "体积无变化"
+            } else if row.stage == .running && row.conversionTarget != nil {
+                "转换并压缩中"
+            } else {
+                row.stage.label
+            }
+            Text(label)
                 .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.secondary)
+        }
+    }
+
+    private var displayName: String {
+        if let appliedURL = row.appliedURL { return appliedURL.lastPathComponent }
+        guard row.writeIssue == nil, let outputFormat = row.output?.convertedTo else {
+            return row.input.url.lastPathComponent
+        }
+        return row.input.url.deletingPathExtension().lastPathComponent + "." + outputFormat.fileExtension
+    }
+
+    private var formatChange: (ImageFormat, ImageFormat)? {
+        if let from = row.output?.convertedFrom, let to = row.output?.convertedTo { return (from, to) }
+        switch row.stage {
+        case .queued, .running, .failed, .cancelled:
+            guard let from = ImageFormat(fileExtension: row.input.url.pathExtension),
+                  let to = row.conversionTarget, from != to else { return nil }
+            return (from, to)
+        default: return nil
         }
     }
 

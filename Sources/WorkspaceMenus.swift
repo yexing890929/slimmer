@@ -253,29 +253,32 @@ struct WorkspaceWindow: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            let notifications = NotificationCenter.default
+            notifications.removeObserver(self, name: NSWindow.didResizeNotification, object: nil)
+            notifications.removeObserver(self, name: NSWindow.didExitFullScreenNotification, object: nil)
+            guard let window else { return }
+            for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification] {
+                notifications.addObserver(self, selector: #selector(positionWindowButtons), name: name, object: window)
+            }
             // SwiftUI finishes configuring the native title bar after attaching this view.
-            DispatchQueue.main.async { [weak self] in
-                guard let window = self?.window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
                 window.styleMask.insert(.fullSizeContentView)
                 window.titleVisibility = .hidden
                 window.isMovableByWindowBackground = true
+                window.acceptsMouseMovedEvents = true
                 window.titlebarAppearsTransparent = true
                 window.titlebarSeparatorStyle = .none
                 window.backgroundColor = NSColor(Palette.canvas)
                 for type in Self.buttonTypes {
                     window.standardWindowButton(type)?.isHidden = false
                 }
-                self?.positionWindowButtons()
+                positionWindowButtons()
             }
         }
 
-        override func layout() {
-            super.layout()
-            // AppKit may lay out the title bar again after the content view resizes.
-            DispatchQueue.main.async { [weak self] in self?.positionWindowButtons() }
-        }
-
-        private func positionWindowButtons() {
+        // Apply the inset synchronously after AppKit lays out the title bar on resize.
+        @objc private func positionWindowButtons() {
             guard let window, !window.styleMask.contains(.fullScreen),
                   let close = window.standardWindowButton(.closeButton) else { return }
             let closeFrame = close.convert(close.bounds, to: nil)

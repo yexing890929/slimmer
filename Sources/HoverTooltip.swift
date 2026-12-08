@@ -3,9 +3,9 @@ import SwiftUI
 
 extension View {
     @ViewBuilder
-    func hoverTooltip(_ text: String?) -> some View {
+    func hoverTooltip(_ text: String?, isHovered: Bool? = nil) -> some View {
         if let text {
-            modifier(HoverTooltip(text: text))
+            modifier(HoverTooltip(text: text, isHovered: isHovered))
         } else {
             self
         }
@@ -27,15 +27,26 @@ extension View {
 
 private struct HoverTooltip: ViewModifier {
     let text: String
+    let isHovered: Bool?
     @State private var hoverID: UUID?
 
     func body(content: Content) -> some View {
         content
-            .onHover { hoverID = $0 ? UUID() : nil }
-            .anchorPreference(key: TooltipPreference.self, value: .bounds) { bounds in
-                guard let hoverID else { return nil }
-                return TooltipTarget(id: hoverID, text: text, bounds: bounds)
+            .onHover { inside in
+                if isHovered == nil { updateHover(inside) }
             }
+            .onChange(of: isHovered, initial: true) { _, hovered in
+                if let hovered { updateHover(hovered) }
+            }
+            .transformAnchorPreference(key: TooltipPreference.self, value: .bounds) { target, bounds in
+                // A tooltip on a nested control takes precedence over its enclosing view.
+                guard target == nil, let hoverID else { return }
+                target = TooltipTarget(id: hoverID, text: text, bounds: bounds)
+            }
+    }
+
+    private func updateHover(_ inside: Bool) {
+        hoverID = inside ? UUID() : nil
     }
 }
 
@@ -78,7 +89,8 @@ private struct TooltipDisplay: View {
         let arrowOffset = min(max(targetRect.midX - x, -arrowLimit), arrowLimit)
 
         if !targetRect.isEmpty {
-            TooltipBubble(text: target.text, above: above, arrowOffset: arrowOffset)
+            TooltipBubble(text: target.text, above: above, arrowOffset: arrowOffset,
+                          availableWidth: size.width - 2 * edgeInset)
                 .fixedSize()
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { bubbleSize = $0 }
                 .position(x: x, y: y)
@@ -115,11 +127,14 @@ private struct TooltipBubble: View {
     let text: String
     let above: Bool
     let arrowOffset: CGFloat
+    let availableWidth: CGFloat
+    private let textInset: CGFloat = 8
 
     private var textWidth: CGFloat {
         let font = NSFont.systemFont(ofSize: 11, weight: .regular)
         let width = (text as NSString).size(withAttributes: [.font: font]).width
-        return min(304, ceil(width) + 1)
+        let maximum = max(0, availableWidth - 2 * (Self.shadowPadding + textInset))
+        return min(maximum, ceil(width) + 1)
     }
 
     var body: some View {
@@ -132,7 +147,7 @@ private struct TooltipBubble: View {
                 .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: textWidth, alignment: .leading)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, textInset)
                 .padding(.vertical, 5)
                 .background(Palette.tooltipBackground, in: RoundedRectangle(cornerRadius: 5))
             if above { arrow }

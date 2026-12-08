@@ -251,6 +251,38 @@ enum Smoke {
             throw FileIssue("restore overwrote an externally modified file")
         } catch let issue as FileIssue where issue.message == "源文件自压缩后已修改，请重新导入" {}
 
+        let conversionInput = Input(url: root.appendingPathComponent("convert.png"), folders: [])
+        let pngBytes = fixtures["png"]!
+        try pngBytes.write(to: conversionInput.url)
+        let converted = try Compression.process(conversionInput, preset: .balanced, cache: cache,
+                                                tools: tools, convertingTo: .jpeg)
+        let convertedURL = converted.replacementURL(for: conversionInput)
+        try require(convertedURL.lastPathComponent == "convert.jpg", "conversion changes the extension")
+        try edited.write(to: convertedURL)
+        do {
+            _ = try Compression.overwrite(conversionInput, output: converted)
+            throw FileIssue("conversion overwrote an existing destination")
+        } catch let issue as FileIssue where issue.message.hasPrefix("已存在同名文件") {}
+        try require(try Data(contentsOf: conversionInput.url) == pngBytes, "source retained on name collision")
+        try require(try Data(contentsOf: convertedURL) == edited, "existing destination retained")
+        try fm.removeItem(at: convertedURL)
+
+        let didConvert = try Compression.overwrite(conversionInput, output: converted)
+        try require(didConvert && !fm.fileExists(atPath: conversionInput.url.path), "original name removed")
+        let convertedBytes = try Data(contentsOf: converted.file)
+        try require(try Data(contentsOf: convertedURL) == convertedBytes, "converted file published")
+        try edited.write(to: conversionInput.url)
+        do {
+            try Compression.restore(conversionInput, from: converted)
+            throw FileIssue("restore overwrote a new file at the original name")
+        } catch let issue as FileIssue where issue.message.hasPrefix("已存在同名文件") {}
+        try require(try Data(contentsOf: conversionInput.url) == edited, "restore conflict retained")
+        try require(try Data(contentsOf: convertedURL) == convertedBytes, "converted file retained on restore conflict")
+        try fm.removeItem(at: conversionInput.url)
+        try Compression.restore(conversionInput, from: converted)
+        try require(try Data(contentsOf: conversionInput.url) == pngBytes, "original name and bytes restored")
+        try require(!fm.fileExists(atPath: convertedURL.path), "converted name removed after restore")
+
         let cancelled = Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }
             return try Compression.discover([assets])
@@ -266,6 +298,32 @@ enum Smoke {
         }.count
         try require(countExported == 103, "all results and collision copies were exported")
         print("101 images exported. GIF timing and loop, orientation, alpha, collisions, unchanged bytes and error handling passed.")
+        let photo = inputs.first { $0.url.pathExtension == "jpg" && $0.url != bad }!
+        for target in ImageFormat.conversionTargets where target.canEncode {
+            let input = target == .jpeg ? conversionInput : photo
+            let compact = try Compression.process(input, preset: .compact, cache: cache, tools: tools, convertingTo: target)
+            let balanced = try Compression.process(input, preset: .balanced, cache: cache, tools: tools, convertingTo: target)
+            let quality = try Compression.process(input, preset: .quality, cache: cache, tools: tools,
+                                                  previous: compact, convertingTo: target)
+            try require(quality.conversionPreset == .quality && quality.file != compact.file,
+                        "\(target.rawValue) conversion reapplies a changed preset")
+            try require(compact.resultSize < balanced.resultSize && balanced.resultSize < quality.resultSize,
+                        "\(target.rawValue) fixture sizes: compact \(compact.resultSize), balanced \(balanced.resultSize), quality \(quality.resultSize)")
+            try require(balanced.conversionPreset == .balanced, "\(target.rawValue) balanced preset is applied")
+            if target == .png {
+                try require(compact.pngMethod != .lossless && balanced.pngMethod != .lossless,
+                            "converted sRGB PNG can reduce color precision within the selected preset")
+                let high = Compression.preview(quality.file, maxPixels: 1000)!
+                let reference = Compression.preview(input.url, maxPixels: 1000)!
+                let small = Compression.preview(compact.file, maxPixels: 1000)!
+                let highPSNR = psnr(reference, high)
+                let smallPSNR = psnr(reference, small)
+                try require(highPSNR > smallPSNR,
+                            "PNG quality preset retains more detail than compact (\(highPSNR) vs \(smallPSNR) dB)")
+            }
+            print("\(target.rawValue) conversion bytes (compact, balanced, quality):",
+                  compact.resultSize, balanced.resultSize, quality.resultSize)
+        }
         for preset in Preset.allCases {
             for ext in ["jpg", "png", "webp", "gif"] {
                 let sample = inputs.first { $0.url.pathExtension == ext && $0.url.lastPathComponent != tinyURL.lastPathComponent && $0.url.lastPathComponent != bad.lastPathComponent }!

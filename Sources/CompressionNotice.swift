@@ -32,6 +32,7 @@ struct CompressionProgress: Equatable {
     let startedAt = ContinuousClock.now
     var completed = 0
     let total: Int
+    var conversion = false
     var cancelling = false
 
     var fraction: Double { Double(completed) / Double(total) }
@@ -46,56 +47,88 @@ struct CompressionBatchSummary {
     var duplicates = 0
     var unsupported = 0
     var unfinished = 0
+    var retainedConversions = 0
+    var conversion = false
+    var target: ImageFormat?
+    private var converted = 0
     private var inputBytes = 0
     private var resultBytes = 0
 
-    mutating func recordSuccess(inputSize: Int, resultSize: Int) {
+    mutating func recordSuccess(inputSize: Int, resultSize: Int, converted: Bool = false) {
         succeeded += 1
+        if converted { self.converted += 1 }
         inputBytes += inputSize
         resultBytes += resultSize
     }
 
     func notice(cancelled: Bool = false) -> WorkspaceNotice {
-        let processed = succeeded + skipped + minimum + failed
+        let processed = succeeded + skipped + minimum + failed + retainedConversions
         let ignored = [
             duplicates > 0 ? "\(duplicates) 张图片已在当前列表中" : nil,
             unsupported > 0 ? "\(unsupported) 张图片格式不受支持" : nil
         ].compactMap { $0 }
+        let retained = retainedConversions > 0 ? ["\(retainedConversions) 张图片已有转换结果"] : []
         let unchanged = [
             minimum > 0 ? "\(minimum) 张图片已最小" : nil,
             skipped > 0 ? "\(skipped) 张图片已压缩" : nil
-        ].compactMap { $0 }
-        let saved = fileSize(inputBytes - resultBytes)
+        ].compactMap { $0 } + retained
+        let difference = inputBytes - resultBytes
+        let saved = fileSize(abs(difference))
+        let amount = difference > 0 ? "共节省 \(saved)" : (difference < 0 ? "体积增加 \(saved)" : "体积无变化")
 
         if cancelled {
-            let finished = [succeeded > 0 ? "已成功压缩 \(succeeded) 张图片" : nil,
+            let finished = [succeeded > 0 ? "已成功\(conversion ? "处理" : "压缩") \(succeeded) 张图片" : nil,
                             failed > 0 ? "\(failed) 张图片处理失败" : nil].compactMap { $0 }
             let incomplete = unfinished > 0 ? ["\(unfinished) 张图片未完成"] : []
             let counts = finished + unchanged + incomplete + ignored
-            let suffix = succeeded + skipped + minimum > 0 ? "已完成的结果仍可使用。" : ""
-            return WorkspaceNotice(tone: .warning, title: "压缩已取消",
-                                     detail: counts.isEmpty ? "已取消本次压缩。" : counts.joined(separator: "，") + "。" + suffix)
+            let suffix = succeeded + skipped + minimum + retainedConversions > 0 ? "已完成的结果仍可使用。" : ""
+            return WorkspaceNotice(tone: .warning, title: conversion ? "转换并压缩已取消" : "压缩已取消",
+                                     detail: counts.isEmpty ? (conversion ? "已取消本次处理。" : "已取消本次压缩。") : counts.joined(separator: "，") + "。" + suffix)
         }
         if processed == 0 {
             return WorkspaceNotice(tone: .warning, title: "无有效文件",
-                                     detail: ignored.isEmpty ? "没有找到可压缩的图片。" : ignored.joined(separator: "，") + "。")
+                                     detail: ignored.isEmpty ? (conversion ? "没有找到可处理的图片。" : "没有找到可压缩的图片。") : ignored.joined(separator: "，") + "。")
         }
         if failed > 0 {
             let partial = succeeded > 0
-            let counts = partial ? ["成功压缩 \(succeeded) 张图片", "失败 \(failed) 张"] : ["\(failed) 张图片处理失败"]
-            let savings = partial ? ["共节省 \(saved)"] : []
+            let counts = partial ? ["成功\(conversion ? "处理" : "压缩") \(succeeded) 张图片", "失败 \(failed) 张"] : ["\(failed) 张图片处理失败"]
+            let savings = partial ? [amount] : []
             let detail = (counts + unchanged + ignored + savings).joined(separator: "，")
-            return WorkspaceNotice(tone: partial ? .success : .failure, title: partial ? "部分压缩成功" : "压缩失败",
+            return WorkspaceNotice(tone: partial ? .success : .failure, title: partial ? (conversion ? "部分处理成功" : "部分压缩成功")
+                                                      : (conversion ? "处理失败" : "压缩失败"),
                                    detail: detail + "。失败原因可在列表中查看。")
         }
-        if succeeded > 0 {
-            let rate = (Double(inputBytes - resultBytes) / Double(inputBytes)).formatted(.percent.precision(.fractionLength(0)))
-            let counts = ["共压缩 \(succeeded) 张图片", "节省空间 \(rate)", "\(fileSize(inputBytes)) → \(fileSize(resultBytes))"]
-            return WorkspaceNotice(tone: .success, title: "压缩完成",
-                                   detail: (counts + unchanged + ignored).joined(separator: "，") + "。")
+        let sameFormat = if conversion, let target, minimum > 0 {
+            ["\(minimum) 张图片已是 \(target.rawValue)\(succeeded > 0 ? " 且体积无变化" : "")"]
+                + (skipped > 0 ? ["\(skipped) 张图片已压缩"] : []) + retained
+        } else {
+            unchanged
         }
-        return WorkspaceNotice(tone: .warning, title: "无需压缩",
-                               detail: (unchanged + ignored + ["体积无变化"]).joined(separator: "，") + "。")
+        if succeeded > 0 {
+            let rate = (Double(abs(difference)) / Double(inputBytes)).formatted(.percent.precision(.fractionLength(0)))
+            let sizes = difference == 0 ? ["体积无变化"] : [
+                difference > 0 ? "节省空间 \(rate)" : "体积增加 \(rate)",
+                "\(fileSize(inputBytes)) → \(fileSize(resultBytes))"
+            ]
+            var counts: [String]
+            let title: String
+            if converted > 0 {
+                let format = target.map { "为 \($0.rawValue)" } ?? ""
+                counts = ["共转换 \(converted) 张图片\(format)"]
+                if succeeded > converted {
+                    let label = target.map { " \($0.rawValue)" } ?? "图片"
+                    counts.append("另有 \(succeeded - converted) 张\(label)已压缩")
+                }
+                title = difference > 0 ? "转换并压缩完成" : "转换完成"
+            } else {
+                counts = ["共压缩 \(succeeded) 张图片"]
+                title = "压缩完成"
+            }
+            return WorkspaceNotice(tone: .success, title: title,
+                                   detail: (counts + sizes + sameFormat + ignored).joined(separator: "，") + "。")
+        }
+        return WorkspaceNotice(tone: .warning, title: conversion ? "无需处理" : "无需压缩",
+                               detail: (sameFormat + ignored + ["体积无变化"]).joined(separator: "，") + "。")
     }
 }
 
@@ -189,7 +222,7 @@ struct WorkspaceFeedbackPresentation: View {
                 .animation(reduceMotion ? nil : .easeOut(duration: progressDuration), value: progress.fraction)
                 .accessibilityHidden(true)
 
-            Text(noticeText(progress.cancelling ? "正在取消…" : "压缩中...\(progress.percentage)%"))
+            Text(noticeText(progress.cancelling ? "正在取消…" : "\(progress.conversion ? "转换并压缩" : "压缩")中...\(progress.percentage)%"))
                 .foregroundStyle(Palette.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)

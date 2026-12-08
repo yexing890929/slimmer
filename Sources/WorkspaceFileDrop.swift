@@ -4,11 +4,25 @@ import UniformTypeIdentifiers
 
 enum FileDropRegion {
     static let inset: CGFloat = 12
-    static let shape = RoundedRectangle(cornerRadius: 4, style: .circular)
+    static let gap: CGFloat = 8
+    static let shape = RoundedRectangle(cornerRadius: 12)
 
-    static func contains(_ point: CGPoint, in size: CGSize) -> Bool {
-        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: inset, dy: inset)
-        return !bounds.isEmpty && shape.path(in: bounds).contains(point)
+    static func bounds(for mode: ImportMode, in size: CGSize) -> CGRect {
+        let width = max(0, size.width - 2 * inset)
+        let availableHeight = max(0, size.height - 2 * inset - gap)
+        let originalHeight = availableHeight * 370 / 570
+        switch mode {
+        case .original: return CGRect(x: inset, y: inset, width: width, height: originalHeight)
+        case .conversion:
+            return CGRect(x: inset, y: inset + originalHeight + gap, width: width, height: availableHeight - originalHeight)
+        }
+    }
+
+    static func mode(at point: CGPoint, in size: CGSize) -> ImportMode? {
+        [.original, .conversion].first { mode in
+            let region = bounds(for: mode, in: size)
+            return !region.isEmpty && shape.path(in: region).contains(point)
+        }
     }
 }
 
@@ -16,19 +30,19 @@ struct WorkspaceFileDrop: DropDelegate {
     @Binding var location: CGPoint?
     let size: CGSize
     let canDrop: () -> Bool
-    let accept: (AsyncStream<(Int, URL)>) -> Void
+    let accept: (ImportMode, AsyncStream<(Int, URL)>) -> Void
 
     func validateDrop(info: DropInfo) -> Bool {
         canDrop() && info.hasItemsConforming(to: [.fileURL])
     }
 
     func dropEntered(info: DropInfo) {
-        updateFeedback(at: info.location, allowed: accepts(info.location))
+        updateFeedback(at: info.location)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let allowed = accepts(info.location)
-        updateFeedback(at: info.location, allowed: allowed)
+        let allowed = canDrop() && FileDropRegion.mode(at: info.location, in: size) != nil
+        updateFeedback(at: info.location)
         return DropProposal(operation: allowed ? .copy : .forbidden)
     }
 
@@ -38,7 +52,7 @@ struct WorkspaceFileDrop: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         location = nil
-        guard accepts(info.location) else { return false }
+        guard canDrop(), let mode = FileDropRegion.mode(at: info.location, in: size) else { return false }
         let providers = info.itemProviders(for: [.fileURL])
         guard !providers.isEmpty else { return false }
         let urls = AsyncStream<(Int, URL)> { continuation in
@@ -55,48 +69,52 @@ struct WorkspaceFileDrop: DropDelegate {
             }
             transfers.notify(queue: .main) { continuation.finish() }
         }
-        accept(urls)
+        accept(mode, urls)
         return true
     }
 
-    private func accepts(_ point: CGPoint) -> Bool {
-        canDrop() && FileDropRegion.contains(point, in: size)
-    }
-
-    private func updateFeedback(at point: CGPoint, allowed: Bool) {
-        location = allowed && NSEvent.pressedMouseButtons != 0 ? point : nil
+    private func updateFeedback(at point: CGPoint) {
+        location = canDrop() && NSEvent.pressedMouseButtons != 0 ? point : nil
     }
 }
 
 struct FileDropFeedback: View {
     let location: CGPoint
     let size: CGSize
+    let outputMode: OutputMode
 
     private static let glow: NSImage? = Bundle.main
         .url(forResource: "DragGlow", withExtension: "png", subdirectory: "Interface")
         .flatMap(NSImage.init(contentsOf:))
 
     var body: some View {
-        let mask = FileDropRegion.shape
-        let inset = FileDropRegion.inset
-        if FileDropRegion.contains(location, in: size) {
-            mask
-                .fill(Palette.compressionSuccess.opacity(0.10))
-                .background {
-                    GeometryReader { _ in
-                        if let glow = Self.glow {
-                            Image(nsImage: glow)
-                                .position(x: location.x - inset, y: location.y - inset + 14)
-                        }
-                    }
-                    .clipShape(mask)
-                }
-                .overlay {
-                    mask.strokeBorder(Palette.compressionSuccess.opacity(0.20), lineWidth: 1)
-                }
-                .padding(inset)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+        ZStack(alignment: .topLeading) {
+            Palette.canvas
+            region(.original)
+            region(.conversion)
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func region(_ mode: ImportMode) -> some View {
+        let frame = FileDropRegion.bounds(for: mode, in: size)
+        let active = mode == FileDropRegion.mode(at: location, in: size)
+        let shape = FileDropRegion.shape
+        return ZStack {
+            shape.fill(Palette.compressionSuccess.opacity(active ? 0.15 : 0.08))
+            if active, let glow = Self.glow {
+                GeometryReader { _ in
+                    Image(nsImage: glow).frame(width: 400, height: 400)
+                        .position(x: location.x - frame.minX, y: location.y - frame.minY + 14)
+                }
+                .clipShape(shape)
+            }
+            (mode == .original ? ImportArtwork.dropCompression : .dropConversion).view()
+            ImportModeLabel(mode: mode, outputMode: outputMode, titleSize: 18)
+        }
+        .frame(width: frame.width, height: frame.height)
+        .overlay { shape.strokeBorder(Palette.compressionSuccess.opacity(0.20), lineWidth: 1) }
+        .position(x: frame.midX, y: frame.midY)
     }
 }

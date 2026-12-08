@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -34,8 +35,41 @@ enum Preset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ImageFormat: String, Sendable {
+    case jpeg = "JPEG", png = "PNG", webp = "WebP", avif = "AVIF", gif = "GIF", heic = "HEIC"
+
+    static let conversionTargets: [Self] = [.jpeg, .png, .webp, .avif]
+    private static let writableTypes = Set(CGImageDestinationCopyTypeIdentifiers() as? [String] ?? [])
+
+    var identifier: String {
+        switch self {
+        case .jpeg: UTType.jpeg.identifier
+        case .png: UTType.png.identifier
+        case .webp: UTType.webP.identifier
+        case .avif: "public.avif"
+        case .gif: UTType.gif.identifier
+        case .heic: UTType.heic.identifier
+        }
+    }
+
+    var fileExtension: String { self == .jpeg ? "jpg" : rawValue.lowercased() }
+    var canEncode: Bool { self == .webp || Self.writableTypes.contains(identifier) }
+
+    init?(identifier: String) {
+        guard let format = (Self.conversionTargets + [.gif, .heic]).first(where: { $0.identifier == identifier })
+        else { return nil }
+        self = format
+    }
+
+    init?(fileExtension: String) {
+        let ext = fileExtension.lowercased()
+        self.init(rawValue: ext == "webp" ? "WebP" : (["jpg", "jpe"].contains(ext) ? "JPEG" : ext.uppercased()))
+    }
+}
+
 struct FileIssue: LocalizedError {
     static let unreadableImage = FileIssue("无法读取图片，文件可能已损坏")
+    static let invalidImageDimensions = FileIssue("图片不完整，或超过 4000 万像素")
 
     let message: String
     let unsupportedFormat: Bool
@@ -60,7 +94,18 @@ struct Output: Sendable {
     let resultSize: Int
     let pngMethod: PNGMethod?
     var alreadyCompressed = false
+    var convertedFrom: ImageFormat? = nil
+    var convertedTo: ImageFormat? = nil
+    var conversionPreset: Preset? = nil
     var file: URL { compressed ?? original }
+
+    func replacementURL(for input: Input) -> URL {
+        guard let convertedTo,
+              input.url.pathExtension.caseInsensitiveCompare(convertedTo.fileExtension) != .orderedSame else {
+            return input.url
+        }
+        return input.url.deletingPathExtension().appendingPathExtension(convertedTo.fileExtension)
+    }
 }
 
 enum Compression {
@@ -119,53 +164,65 @@ enum Compression {
 
     static func process(_ input: Input, preset: Preset, cache: URL,
                         tools: Bundle = .main, previous: Output? = nil,
-                        knownResults: Set<Data> = []) throws -> Output {
+                        knownResults: Set<Data> = [], convertingTo target: ImageFormat? = nil) throws -> Output {
         try Task.checkCancellation()
         if let issue = input.issue { throw FileIssue(issue) }
         let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw FileIssue("源文件已不可用")
         }
-        let bytes = try Data(contentsOf: previous?.file ?? input.url)
+        let bytes = try Data(contentsOf: (target == nil ? previous?.file : previous?.original) ?? input.url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String? else {
-            let expectedImage = ["jpg", "jpeg", "jpe", "png", "webp", "gif", "heic"]
-                .contains(input.url.pathExtension.lowercased())
-            throw expectedImage ? FileIssue.unreadableImage : unsupportedImageFormat
+            let expectedImage = ImageFormat(fileExtension: input.url.pathExtension)
+            throw expectedImage != nil && (expectedImage != .avif || target != nil)
+                ? FileIssue.unreadableImage : unsupportedImageFormat
         }
-        guard [UTType.jpeg, .png, .webP, .gif, .heic].contains(where: { $0.identifier == identifier }) else {
+        guard let sourceFormat = ImageFormat(identifier: identifier), sourceFormat != .avif || target != nil else {
+            if target != nil {
+                throw FileIssue("仅支持 JPEG、PNG、静态 WebP、AVIF、GIF 和 HEIC 图片转换", unsupportedFormat: true)
+            }
             throw unsupportedImageFormat
         }
         let isGIF = identifier == UTType.gif.identifier
         let isHEIC = identifier == UTType.heic.identifier
         let frameCount = CGImageSourceGetCount(source)
-        if isHEIC {
-            guard frameCount > 0 else { throw FileIssue.unreadableImage }
+        guard frameCount > 0 else { throw FileIssue.unreadableImage }
+        if isHEIC && target == nil {
             guard frameCount == 1 else {
                 throw FileIssue("HEIC 仅支持单张静态图片", unsupportedFormat: true)
             }
         }
         let animatedWebP = identifier == UTType.webP.identifier && bytes.count >= 30 &&
             bytes[12..<16].elementsEqual("VP8X".utf8) && (bytes[20] & 0x02) != 0
+        if target != nil, animatedWebP || frameCount > 1 {
+            throw FileIssue("暂不支持动图转换", unsupportedFormat: true)
+        }
         guard !animatedWebP, isGIF || frameCount == 1 else {
             throw FileIssue("动图压缩目前仅支持 GIF", unsupportedFormat: true)
         }
-        guard CGImageSourceGetStatus(source) == .statusComplete,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard CGImageSourceGetStatus(source) == .statusComplete else { throw FileIssue.unreadableImage }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 40_000_000 / height,
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              width > 0, height > 0, width <= 40_000_000 / height else {
+            throw FileIssue.invalidImageDimensions
+        }
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
-            throw FileIssue("图片不完整，或超过 4000 万像素")
+            throw FileIssue.unreadableImage
         }
         let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-        let alreadyCompressed = previous == nil && !knownResults.isEmpty &&
+        let converted = target.map { $0 != sourceFormat } ?? false
+        let alreadyCompressed = !converted && previous == nil && !knownResults.isEmpty &&
             knownResults.contains(Data(SHA256.hash(data: bytes)))
         let encoded: Data
         var pngMethod: PNGMethod?
         if alreadyCompressed {
             encoded = bytes
+        } else if let target, converted || target == .avif {
+            (encoded, pngMethod) = try convert(source, image: image, orientation: orientation,
+                                               target: target, preset: preset, tools: tools)
         } else if isGIF {
             encoded = try gif(bytes, encoder: tools.url(forAuxiliaryExecutable: "gifsicle"), preset: preset)
         } else if identifier == UTType.webP.identifier {
@@ -181,8 +238,11 @@ enum Compression {
             pngMethod = result.method
         }
         try Task.checkCancellation()
-        let smaller = encoded.count < bytes.count
-        if let previous, !smaller { return previous }
+        let writesResult = converted || encoded.count < bytes.count
+        if let previous, !writesResult || (target != nil && previous.compressed != nil
+            && encoded.count >= previous.resultSize && (!converted || previous.conversionPreset == preset)) {
+            return previous
+        }
         let folder = cache.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
@@ -193,15 +253,66 @@ enum Compression {
                 try bytes.write(to: original)
             }
             let compressed = folder.appendingPathComponent("compressed")
-            if smaller { try encoded.write(to: compressed) }
-            return Output(original: original, compressed: smaller ? compressed : nil,
+            if writesResult { try encoded.write(to: compressed) }
+            return Output(original: original, compressed: writesResult ? compressed : nil,
                           originalSize: previous?.originalSize ?? bytes.count,
-                          resultSize: smaller ? encoded.count : bytes.count,
-                          pngMethod: pngMethod, alreadyCompressed: alreadyCompressed)
+                          resultSize: writesResult ? encoded.count : bytes.count,
+                          pngMethod: pngMethod, alreadyCompressed: alreadyCompressed,
+                          convertedFrom: converted ? sourceFormat : nil, convertedTo: converted ? target : nil,
+                          conversionPreset: converted ? preset : nil)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
+    }
+
+    private static func convert(_ source: CGImageSource, image: CGImage, orientation: Int,
+                                target: ImageFormat, preset: Preset, tools: Bundle) throws -> (Data, PNGMethod?) {
+        let oriented: CGImage
+        if orientation == 1 {
+            oriented = image
+        } else {
+            guard let transformed = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(image.width, image.height)
+            ] as CFDictionary) else { throw FileIssue("无法读取图片方向") }
+            oriented = transformed
+        }
+
+        let encoded: Data
+        if target == .webp {
+            encoded = try webP(oriented, preset: preset)
+        } else {
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, target.identifier as CFString, 1, nil)
+            else { throw FileIssue("当前系统不支持 \(target.rawValue) 编码") }
+            var options: [CFString: Any] = [:]
+            if target == .jpeg || target == .avif {
+                options[kCGImageDestinationLossyCompressionQuality] = preset.quality
+            }
+            if target == .jpeg {
+                options[kCGImageDestinationBackgroundColor] = NSColor.white.cgColor
+            }
+            CGImageDestinationAddImage(destination, oriented, options as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw FileIssue("无法编码为 \(target.rawValue)") }
+            encoded = data as Data
+        }
+
+        try Task.checkCancellation()
+        guard let output = CGImageSourceCreateWithData(encoded as CFData, nil),
+              (CGImageSourceGetType(output) as String?) == target.identifier,
+              let properties = CGImageSourceCopyPropertiesAtIndex(output, 0, nil) as? [CFString: Any],
+              properties[kCGImagePropertyPixelWidth] as? Int == oriented.width,
+              properties[kCGImagePropertyPixelHeight] as? Int == oriented.height else {
+            throw FileIssue("无法验证转换后的 \(target.rawValue) 图片")
+        }
+        if target == .png {
+            let result = try PNGCompression.optimize(encoded, image: oriented, properties: properties, preset: preset,
+                                                     tools: tools, generatedForConversion: true)
+            return (result.bytes, result.method)
+        }
+        return (encoded, nil)
     }
 
     private static func heic(_ source: CGImageSource, original: Data, properties: [CFString: Any],
@@ -396,7 +507,7 @@ enum Compression {
         return context
     }
 
-    private static func webP(_ image: CGImage, originalSize: Int, preset: Preset) throws -> Data {
+    private static func webP(_ image: CGImage, originalSize: Int? = nil, preset: Preset) throws -> Data {
         let width = image.width
         let height = image.height
         guard width <= 16_383, height <= 16_383 else {
@@ -422,7 +533,7 @@ enum Compression {
             let count = WebPEncodeLosslessRGBA(rgba, w, h, stride, &result)
             if let result {
                 defer { WebPFree(result) }
-                if count > 0, count <= originalSize - max(1, originalSize / 20) {
+                if count > 0, originalSize.map({ count <= $0 - max(1, $0 / 20) }) ?? true {
                     return Data(bytes: result, count: count)
                 }
             }
@@ -442,7 +553,7 @@ enum Compression {
             guard count > 0, let result else { throw FileIssue("WebP 编码失败") }
             if count < (best?.count ?? Int.max) { best = Data(bytes: result, count: count) }
             WebPFree(result)
-            if count < originalSize { break }
+            if originalSize.map({ count < $0 }) ?? true { break }
         }
         guard let best else { throw FileIssue("WebP 编码失败") }
         return best
@@ -473,7 +584,7 @@ enum Compression {
         defer { try? fm.removeItem(at: temp) }
         try fm.copyItem(at: output.file, to: temp)
         let base = input.url.deletingPathExtension().lastPathComponent
-        let ext = input.url.pathExtension
+        let ext = output.convertedTo?.fileExtension ?? input.url.pathExtension
         var index = 1
         while true {
             let stem = index == 1 ? base : "\(base) (\(index))"
@@ -491,29 +602,72 @@ enum Compression {
     // Only replace the source whose bytes were used to produce this result.
     static func overwrite(_ input: Input, output: Output, replacing previous: Output? = nil) throws -> Bool {
         guard let compressed = output.compressed else { return false }
-        return try replaceSource(input, expected: previous?.file ?? output.original, with: compressed)
+        return try replaceSource(at: previous?.replacementURL(for: input) ?? input.url,
+                                 expected: previous?.file ?? output.original, with: compressed,
+                                 at: output.replacementURL(for: input))
     }
 
     static func restore(_ input: Input, from output: Output) throws {
-        try replaceSource(input, expected: output.file, with: output.original)
+        try replaceSource(at: output.replacementURL(for: input), expected: output.file,
+                          with: output.original, at: input.url)
     }
 
     @discardableResult
-    private static func replaceSource(_ input: Input, expected: URL, with replacement: URL) throws -> Bool {
-        let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw FileIssue("源文件已不可用")
-        }
-        let current = try Data(contentsOf: input.url)
+    private static func replaceSource(at source: URL, expected: URL, with replacement: URL,
+                                      at destination: URL) throws -> Bool {
+        let fm = FileManager.default
         let result = try Data(contentsOf: replacement)
-        if current == result { return false }
+        let current = try regularFileBytes(at: source)
+        if source == destination && current == result { return false }
         guard current == (try Data(contentsOf: expected)) else {
             throw FileIssue("源文件自压缩后已修改，请重新导入")
         }
-        guard FileManager.default.isWritableFile(atPath: input.url.path) else {
-            throw FileIssue("源文件不可写")
+        guard fm.isWritableFile(atPath: source.path) else { throw FileIssue("源文件不可写") }
+        if source == destination {
+            try result.write(to: source, options: .atomic)
+            return true
         }
-        try result.write(to: input.url, options: .atomic)
+
+        let directory = source.deletingLastPathComponent()
+        let staged = directory.appendingPathComponent(".slimmer-" + UUID().uuidString)
+        try result.write(to: staged, options: [.withoutOverwriting])
+        defer { try? fm.removeItem(at: staged) }
+        if let permissions = try fm.attributesOfItem(atPath: source.path)[.posixPermissions] {
+            try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: staged.path)
+        }
+        let stagedIdentifier = try staged.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        // Publish the new name exclusively before removing the old one. An interruption can leave
+        // both files on disk, but it cannot leave neither file or overwrite an unrelated destination.
+        guard renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            if code == EEXIST { throw FileIssue("已存在同名文件：\(destination.lastPathComponent)") }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: destination.path])
+        }
+        do {
+            guard try regularFileBytes(at: source) == current else {
+                throw FileIssue("文件已被修改，请重新导入")
+            }
+            guard try regularFileBytes(at: destination) == result else {
+                throw FileIssue("写入的文件已被修改")
+            }
+            try fm.removeItem(at: source)
+        } catch {
+            let values = try? destination.resourceValues(forKeys: [.fileResourceIdentifierKey, .isSymbolicLinkKey])
+            if let stagedIdentifier, let publishedIdentifier = values?.fileResourceIdentifier,
+               values?.isSymbolicLink != true, stagedIdentifier.isEqual(publishedIdentifier),
+               (try? regularFileBytes(at: destination)) == result {
+                try? fm.removeItem(at: destination)
+            }
+            throw error
+        }
         return true
+    }
+
+    private static func regularFileBytes(at url: URL) throws -> Data {
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw FileIssue("源文件已不可用")
+        }
+        return try Data(contentsOf: url)
     }
 }

@@ -15,7 +15,8 @@ enum PNGMethod: Sendable {
 }
 
 enum PNGCompression {
-    static func optimize(_ original: Data, image: CGImage, properties: [CFString: Any], preset: Preset, tools: Bundle) throws -> (bytes: Data, method: PNGMethod) {
+    static func optimize(_ original: Data, image: CGImage, properties: [CFString: Any], preset: Preset,
+                         tools: Bundle, generatedForConversion: Bool = false) throws -> (bytes: Data, method: PNGMethod) {
         guard let optimizer = tools.url(forAuxiliaryExecutable: "oxipng") else {
             throw FileIssue("应用内的 PNG 优化器不可用")
         }
@@ -36,14 +37,26 @@ enum PNGCompression {
             best = bytes
         }
 
-        guard allowsColorReduction(original, opaqueRGBOnly: preset == .quality) else { return (best, .lossless) }
-        if preset == .quality {
-            let target = original.count - original.count * 18 / 100
+        // ImageIO can attach color descriptors and generated EXIF to standard sRGB conversions.
+        let generatedSRGB = generatedForConversion && image.colorSpace?.name == CGColorSpace.sRGB
+        guard allowsColorReduction(original, opaqueRGBOnly: preset == .quality, generatedSRGB: generatedSRGB)
+        else { return (best, .lossless) }
+        func optimizeTrueColor() throws -> (Data, PNGMethod) {
+            guard allowsColorReduction(original, opaqueRGBOnly: true, generatedSRGB: generatedSRGB) else {
+                return (best, .lossless)
+            }
+            let savingPercent = switch preset {
+            case .quality: 18
+            case .balanced: 32
+            case .compact: 48
+            }
+            let target = original.count - original.count * savingPercent / 100
             guard best.count > target else { return (best, .lossless) }
             let density = properties.filter { $0.key == kCGImagePropertyDPIWidth || $0.key == kCGImagePropertyDPIHeight }
             return try optimizeSubtleColor(image, density: density, lossless: best, target: target, directory: directory,
-                                           optimizer: optimizer, arguments: arguments)
+                                           optimizer: optimizer, arguments: arguments, preset: preset)
         }
+        if preset == .quality { return try optimizeTrueColor() }
         guard let quantizer = tools.url(forAuxiliaryExecutable: "pngquant") else {
             throw FileIssue("应用内的 PNG 调色板编码器不可用")
         }
@@ -62,7 +75,7 @@ enum PNGCompression {
             status = try run(quantizer, fallback + options)
         }
         guard status == 0, let paletteBytes = try? Data(contentsOf: palette) else {
-            return (best, .lossless)
+            return generatedSRGB ? try optimizeTrueColor() : (best, .lossless)
         }
 
         let optimizedPalette = directory.appendingPathComponent("optimized-palette.png")
@@ -77,12 +90,13 @@ enum PNGCompression {
             candidate = bytes
         }
         // Keep exact pixels when quantization would offer little additional savings.
-        return candidate.count < best.count - max(1, best.count / 20) ? (candidate, .palette) : (best, .lossless)
+        if candidate.count < best.count - max(1, best.count / 20) { return (candidate, .palette) }
+        return generatedSRGB ? try optimizeTrueColor() : (best, .lossless)
     }
 
     private static func optimizeSubtleColor(_ image: CGImage, density: [CFString: Any], lossless: Data, target: Int,
                                            directory: URL, optimizer: URL,
-                                           arguments: [String]) throws -> (Data, PNGMethod) {
+                                           arguments: [String], preset: Preset) throws -> (Data, PNGMethod) {
         let w = image.width
         let h = image.height
         guard let space = image.colorSpace, space.model == .rgb,
@@ -96,7 +110,11 @@ enum PNGCompression {
         defer { withExtendedLifetime(context) {} }
         let reference = UnsafeRawBufferPointer(start: pixelData, count: w * h * 4)
         var best = lossless
-        let trials = [(step: 2, roundGreen: false), (step: 2, roundGreen: true), (step: 4, roundGreen: true)]
+        let trials: [(step: Int, roundGreen: Bool)] = switch preset {
+        case .quality: [(2, false), (2, true), (4, true)]
+        case .balanced: [(4, false), (4, true), (8, true)]
+        case .compact: [(8, false), (8, true), (12, true)]
+        }
         for (index, trial) in trials.enumerated() {
             let step = trial.step
             try Task.checkCancellation()
@@ -146,9 +164,10 @@ enum PNGCompression {
         return process.terminationStatus
     }
 
-    private static func allowsColorReduction(_ bytes: Data, opaqueRGBOnly: Bool) -> Bool {
+    private static func allowsColorReduction(_ bytes: Data, opaqueRGBOnly: Bool, generatedSRGB: Bool) -> Bool {
         // pngquant's libpng backend doesn't convert custom color profiles.
-        var unsupported: Set<String> = ["iCCP", "cHRM", "cICP", "mDCv", "cLLi", "eXIf", "bKGD", "acTL"]
+        var unsupported: Set<String> = ["cICP", "mDCv", "cLLi", "bKGD", "acTL"]
+        if !generatedSRGB { unsupported.formUnion(["iCCP", "cHRM", "eXIf"]) }
         if opaqueRGBOnly { unsupported.formUnion(["tRNS", "sBIT", "gAMA"]) }
         guard bytes.count >= 33, bytes[24] <= 8,
               !opaqueRGBOnly || bytes[24] == 8 && bytes[25] == 2 else { return false }
