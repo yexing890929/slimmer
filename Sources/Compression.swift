@@ -97,6 +97,7 @@ struct Output: Sendable {
     var convertedFrom: ImageFormat? = nil
     var convertedTo: ImageFormat? = nil
     var conversionPreset: Preset? = nil
+    var sourceFormat: ImageFormat? = nil
     var file: URL { compressed ?? original }
 
     func replacementURL(for input: Input) -> URL {
@@ -164,14 +165,20 @@ enum Compression {
 
     static func process(_ input: Input, preset: Preset, cache: URL,
                         tools: Bundle = .main, previous: Output? = nil,
-                        knownResults: Set<Data> = [], convertingTo target: ImageFormat? = nil) throws -> Output {
+                        knownResults: Set<Data> = [], convertingTo target: ImageFormat? = nil,
+                        originalSource: URL? = nil) throws -> Output {
         try Task.checkCancellation()
         if let issue = input.issue { throw FileIssue(issue) }
-        let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw FileIssue("源文件已不可用")
+        let bytes: Data
+        if let originalSource {
+            bytes = try regularFileBytes(at: originalSource)
+        } else {
+            let values = try input.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                throw FileIssue("源文件已不可用")
+            }
+            bytes = try Data(contentsOf: (target == nil ? previous?.file : previous?.original) ?? input.url)
         }
-        let bytes = try Data(contentsOf: (target == nil ? previous?.file : previous?.original) ?? input.url)
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let identifier = CGImageSourceGetType(source) as String? else {
             let expectedImage = ImageFormat(fileExtension: input.url.pathExtension)
@@ -259,7 +266,7 @@ enum Compression {
                           resultSize: writesResult ? encoded.count : bytes.count,
                           pngMethod: pngMethod, alreadyCompressed: alreadyCompressed,
                           convertedFrom: converted ? sourceFormat : nil, convertedTo: converted ? target : nil,
-                          conversionPreset: converted ? preset : nil)
+                          conversionPreset: converted ? preset : nil, sourceFormat: sourceFormat)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error

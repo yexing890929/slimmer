@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private extension Preset {
+extension Preset {
     var menuTitle: String {
         switch self {
         case .compact: "更小体积"

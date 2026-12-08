@@ -50,8 +50,13 @@ struct Row: Identifiable {
     var exportedURL: URL?
     var exportFailed = false
     var conversionTarget: ImageFormat? = nil
+    var processingPreset: Preset?
+    var reprocessIssue: String?
 
     var hasSettled: Bool { stage != .queued && stage != .running }
+    var currentFormat: ImageFormat? {
+        output?.convertedTo ?? output?.sourceFormat ?? ImageFormat(fileExtension: input.url.pathExtension)
+    }
 
     var canCompare: Bool { hasSettled && output != nil }
     var appliedURL: URL? { applied?.replacementURL(for: input) }
@@ -83,6 +88,12 @@ enum OutputMode: String, CaseIterable, Sendable {
     case overwrite = "原地覆盖"
 }
 
+struct ReprocessSettings {
+    var format: ImageFormat?
+    var preset: Preset?
+    var hasChanges: Bool { format != nil || preset != nil }
+}
+
 struct ResultListAppend: Equatable, Sendable {
     let firstRowID: URL
     let firstRowIndex: Int
@@ -104,6 +115,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var showingResults = false
     @Published var selection: Set<URL> = []
     @Published var importChoice: ImportChoice?
+    @Published var showingReprocess = false
     @Published var preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .balanced {
         didSet { UserDefaults.standard.set(preset.rawValue, forKey: "preset") }
     }
@@ -143,6 +155,9 @@ final class Workspace: ObservableObject {
     var canRecompress: Bool {
         !busy && rows.contains { selection.contains($0.id) && $0.canRecompress }
     }
+    var showsChoicePanel: Bool { importChoice != nil || showingReprocess }
+    var selectedRows: [Row] { rows.filter { selection.contains($0.id) } }
+    var canReprocessSelection: Bool { !busy && !selection.isEmpty }
     var canRemove: Bool { !busy && !selection.isEmpty }
 
     func select(_ id: URL, modifiers: NSEvent.ModifierFlags) {
@@ -174,7 +189,7 @@ final class Workspace: ObservableObject {
     }
 
     func chooseFiles() {
-        guard !busy, importChoice == nil else { return }
+        guard !busy, !showsChoicePanel else { return }
         importChoice = .mode
     }
 
@@ -200,7 +215,7 @@ final class Workspace: ObservableObject {
     }
 
     func receiveDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
-        guard !busy, importChoice == nil else { return }
+        guard !busy, !showsChoicePanel else { return }
         switch mode {
         case .original: add(urls)
         case .conversion: importChoice = .dropped(urls)
@@ -299,28 +314,54 @@ final class Workspace: ObservableObject {
         }
     }
 
-    private func process(_ indices: [Int], recompressing: Bool = false, duplicates: Int = 0) async {
+    func chooseReprocess() {
+        guard canReprocessSelection, !showsChoicePanel else { return }
+        showingReprocess = true
+    }
+
+    func reprocessSelection(_ settings: ReprocessSettings) {
+        guard showingReprocess, canReprocessSelection, settings.hasChanges,
+              settings.format?.canEncode != false else { return }
+        let indices = rows.indices.filter { selection.contains(rows[$0].id) }
+        guard !indices.isEmpty else { return }
+        showingReprocess = false
+        notice = ""
+        exportNotice = nil
+        compressionFeedback = nil
+        activity = "正在重新处理"
+        task = Task {
+            defer { activity = nil; task = nil }
+            await process(indices, reprocessing: settings)
+        }
+    }
+
+    private func process(_ indices: [Int], recompressing: Bool = false, duplicates: Int = 0,
+                         reprocessing: ReprocessSettings? = nil) async {
         let formats = Set(indices.compactMap { rows[$0].conversionTarget })
         let converting = !formats.isEmpty
-        activity = converting ? "正在转换并压缩" : "正在压缩"
-        let preset = self.preset
+        activity = reprocessing != nil ? "正在重新处理" : (converting ? "正在转换并压缩" : "正在压缩")
+        let defaultPreset = preset
         let mode = outputMode
         let cache = self.cache
-        var fingerprints = Set(knownResults[preset.rawValue, default: []])
-        var newFingerprints: [Data] = []
+        var fingerprints = knownResults.mapValues(Set.init)
+        var newFingerprints: [String: [Data]] = [:]
         var pendingResults: [Task<Void, Never>] = []
         var summary = CompressionBatchSummary(duplicates: duplicates, conversion: converting,
-                                              target: formats.count == 1 ? formats.first : nil)
+                                              target: formats.count == 1 ? formats.first : nil,
+                                              reprocessing: reprocessing != nil)
         defer {
             if !newFingerprints.isEmpty {
-                knownResults[preset.rawValue] = Array((knownResults[preset.rawValue, default: []] + newFingerprints).suffix(4_096))
+                for (key, hashes) in newFingerprints {
+                    knownResults[key] = Array((knownResults[key, default: []] + hashes).suffix(4_096))
+                }
                 UserDefaults.standard.set(knownResults, forKey: "compressedFingerprints")
             }
         }
-        compressionFeedback = .progress(CompressionProgress(total: indices.count, conversion: converting))
+        compressionFeedback = .progress(CompressionProgress(total: indices.count, conversion: converting,
+                                                            reprocessing: reprocessing != nil))
         for (position, index) in indices.enumerated() {
             if Task.isCancelled {
-                if rows[index].output == nil { rows[index].stage = .cancelled }
+                if reprocessing == nil, rows[index].output == nil { rows[index].stage = .cancelled }
                 summary.unfinished += 1
                 continue
             }
@@ -332,9 +373,19 @@ final class Workspace: ObservableObject {
                 }
             }
             let previous = rows[index]
+            let preset = reprocessing.map { $0.preset ?? previous.processingPreset ?? defaultPreset } ?? defaultPreset
+            let target: ImageFormat?
+            if let reprocessing {
+                target = reprocessing.format ?? previous.output?.convertedTo
+                    ?? (previous.currentFormat == .avif ? .avif : nil)
+            } else {
+                target = previous.conversionTarget
+            }
             let loadingDeadline = ContinuousClock.now + .milliseconds(500)
             rows[index].stage = .running
             rows[index].completion = nil
+            rows[index].reprocessIssue = nil
+            if reprocessing != nil { rows[index].conversionTarget = target }
             if previous.thumbnail == nil, previous.input.issue == nil {
                 rows[index].thumbnail = try? await inBackground {
                     Compression.preview(previous.input.url, maxPixels: 96)
@@ -344,12 +395,13 @@ final class Workspace: ObservableObject {
             var candidate: Output?
             do {
                 let priorResult = recompressing ? previous.output : nil
-                let known = recompressing ? [] : fingerprints
+                let known = recompressing || reprocessing != nil ? [] : fingerprints[preset.rawValue, default: []]
+                let originalSource = reprocessing != nil ? (previous.applied ?? previous.output)?.original : nil
                 let output = try await inBackground {
                     try autoreleasepool {
                         try Compression.process(previous.input, preset: preset, cache: cache,
                                                 previous: priorResult, knownResults: known,
-                                                convertingTo: previous.conversionTarget)
+                                                convertingTo: target, originalSource: originalSource)
                     }
                 }
                 candidate = output
@@ -368,28 +420,44 @@ final class Workspace: ObservableObject {
                 }
                 var applied = previous.applied
                 var writeIssue: Row.WriteIssue?
-                if mode == .overwrite, output.compressed != nil {
+                if mode == .overwrite, output.compressed != nil || (reprocessing != nil && previous.applied != nil) {
                     do {
-                        let wrote = try await inBackground {
+                        let appliedOutput = try await inBackground {
                             try Task.checkCancellation()
-                            return try Compression.overwrite(previous.input, output: output, replacing: previous.applied)
+                            if output.compressed != nil {
+                                let wrote = try Compression.overwrite(previous.input, output: output, replacing: previous.applied)
+                                return wrote || previous.applied != nil ? output : nil
+                            }
+                            if let previousApplied = previous.applied {
+                                try Compression.restore(previous.input, from: previousApplied)
+                            }
+                            return nil
                         }
-                        if wrote || applied != nil { applied = output }
+                        applied = appliedOutput
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         writeIssue = Row.WriteIssue(operation: .overwrite, reason: error.localizedDescription)
                     }
                 }
+                if reprocessing != nil, let writeIssue {
+                    var retained = previous
+                    retained.reprocessIssue = "覆盖失败：\(writeIssue.reason)"
+                    rows[index] = retained
+                    removeCache(for: [output], keeping: [previous.output, previous.applied])
+                    summary.failed += 1
+                    continue
+                }
                 let result = writeIssue == nil ? output : priorResult ?? output
                 if let compressed = result.compressed,
                    mode == .copy || writeIssue == nil,
                    let digest = try? await inBackground({ Data(SHA256.hash(data: try Data(contentsOf: compressed))) }),
-                   fingerprints.insert(digest).inserted {
-                    newFingerprints.append(digest)
+                   fingerprints[preset.rawValue, default: []].insert(digest).inserted {
+                    newFingerprints[preset.rawValue, default: []].append(digest)
                 }
                 let baseline = retryingOverwrite ? previous.applied?.resultSize : priorResult?.resultSize
-                let inputSize = baseline ?? result.originalSize
+                let inputSize = reprocessing != nil ? (previous.output?.resultSize ?? result.originalSize)
+                    : (baseline ?? result.originalSize)
                 let stage: Stage
                 if let writeIssue {
                     stage = .failed("覆盖失败：\(writeIssue.reason)")
@@ -397,8 +465,8 @@ final class Workspace: ObservableObject {
                 } else if result.alreadyCompressed {
                     stage = .skipped
                     summary.skipped += 1
-                } else if result.compressed != nil {
-                    stage = .ready
+                } else if result.compressed != nil || (reprocessing != nil && previous.output?.compressed != nil) {
+                    stage = result.compressed != nil ? .ready : .unchanged
                     summary.recordSuccess(inputSize: inputSize,
                                           resultSize: result.resultSize, converted: result.convertedTo != nil)
                 } else {
@@ -412,6 +480,8 @@ final class Workspace: ObservableObject {
                     row.applied = applied
                     row.writeIssue = writeIssue
                     row.stage = stage
+                    if writeIssue == nil { row.processingPreset = preset }
+                    if reprocessing != nil { row.exportFailed = false }
                     if stage == .ready {
                         row.completion = Row.Completion(date: Date(), inputSize: inputSize)
                     }
@@ -429,11 +499,20 @@ final class Workspace: ObservableObject {
                 }
             } catch is CancellationError {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
-                rows[index].stage = previous.output == nil ? .cancelled : previous.stage
+                if reprocessing != nil {
+                    rows[index] = previous
+                } else {
+                    rows[index].stage = previous.output == nil ? .cancelled : previous.stage
+                }
                 summary.unfinished += 1
             } catch {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
-                if (error as? FileIssue)?.unsupportedFormat == true {
+                if reprocessing != nil {
+                    var retained = previous
+                    retained.reprocessIssue = error.localizedDescription
+                    rows[index] = retained
+                    summary.failed += 1
+                } else if (error as? FileIssue)?.unsupportedFormat == true {
                     rows[index].stage = .unsupportedFormat(error.localizedDescription)
                     summary.unsupported += 1
                 } else {
@@ -485,6 +564,7 @@ final class Workspace: ObservableObject {
     }
 
     private func clearBatch() {
+        showingReprocess = false
         pendingAppendScroll = nil
         rows.removeAll()
         known.removeAll()
@@ -530,7 +610,7 @@ final class Workspace: ObservableObject {
                     }
                     let uncompressed = Output(original: original.original, compressed: nil,
                                               originalSize: original.originalSize, resultSize: original.originalSize,
-                                              pngMethod: nil)
+                                              pngMethod: nil, sourceFormat: original.sourceFormat)
                     removeCache(for: [row.output, row.applied], keeping: [uncompressed])
                     if let compressed = original.compressed { try? FileManager.default.removeItem(at: compressed) }
                     let previousSize = row.output?.resultSize ?? original.resultSize
@@ -541,6 +621,7 @@ final class Workspace: ObservableObject {
                     restored.completion = previousSize < uncompressed.resultSize
                         ? Row.Completion(date: Date(), inputSize: previousSize) : nil
                     restored.writeIssue = nil
+                    restored.reprocessIssue = nil
                     restored.exportedURL = nil
                     rows[index] = restored
                 } catch {
@@ -572,7 +653,7 @@ final class Workspace: ObservableObject {
     }
 
     func export() {
-        guard importChoice == nil, !busy, !targets.isEmpty else { return }
+        guard !showsChoicePanel, !busy, !targets.isEmpty else { return }
         let work = targets
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -656,19 +737,19 @@ struct Slimmer: App {
             CommandGroup(replacing: .newItem) {
                 Button("添加文件…", action: workspace.chooseFiles)
                     .keyboardShortcut("o")
-                    .disabled(workspace.busy || workspace.importChoice != nil)
+                    .disabled(workspace.busy || workspace.showsChoicePanel)
                 Button("导出…", action: workspace.export)
                     .keyboardShortcut("e")
-                    .disabled(!workspace.showingResults || workspace.importChoice != nil || workspace.busy || workspace.targets.isEmpty)
+                    .disabled(!workspace.showingResults || workspace.showsChoicePanel || workspace.busy || workspace.targets.isEmpty)
                 Button("取消压缩", action: workspace.cancel)
                     .keyboardShortcut(.escape, modifiers: [])
                     .disabled(workspace.activity == nil)
             }
             CommandGroup(after: .pasteboard) {
                 Button("选择全部图片", action: workspace.selectAll)
-                    .disabled(!workspace.showingResults || workspace.importChoice != nil)
+                    .disabled(!workspace.showingResults || workspace.showsChoicePanel)
                 Button("删除所选记录", action: workspace.removeSelection)
-                    .disabled(!workspace.showingResults || workspace.importChoice != nil || !workspace.canRemove)
+                    .disabled(!workspace.showingResults || workspace.showsChoicePanel || !workspace.canRemove)
             }
         }
     }
@@ -680,9 +761,9 @@ struct WorkspaceView: View {
     @State private var dropLocation: CGPoint?
     @State private var compared: Row?
 
-    private var importChoiceAnimation: Animation {
+    private var choicePanelAnimation: Animation {
         if reduceMotion { return .easeInOut(duration: 0.18) }
-        if workspace.importChoice != nil {
+        if workspace.showsChoicePanel {
             return .timingCurve(0.30, 0.04, 0.20, 1, duration: 0.28)
         }
         return .timingCurve(0.42, 0.05, 0.78, 0.60, duration: 0.26)
@@ -707,7 +788,7 @@ struct WorkspaceView: View {
             }
             .onDrop(of: [.fileURL], delegate: WorkspaceFileDrop(
                 location: $dropLocation, size: geometry.size,
-                canDrop: { !workspace.busy && workspace.importChoice == nil }, accept: workspace.receiveDrop
+                canDrop: { !workspace.busy && !workspace.showsChoicePanel }, accept: workspace.receiveDrop
             ))
             .overlay(alignment: .bottom) {
                 WorkspaceFeedbackPresentation(
@@ -716,24 +797,33 @@ struct WorkspaceView: View {
                     cancel: workspace.cancel, dismiss: workspace.dismissFeedback
                 )
             }
-            .accessibilityHidden(workspace.importChoice != nil)
+            .accessibilityHidden(workspace.showsChoicePanel)
             .overlay(alignment: .bottom) {
                 ZStack(alignment: .bottom) {
-                    if let choice = workspace.importChoice {
+                    if workspace.showsChoicePanel {
                         Color.black.opacity(0.30)
                             .ignoresSafeArea()
                             .accessibilityHidden(true)
                             .onTapGesture {}
                             .transition(.opacity)
-                        ImportChoicePanel(choice: choice, workspace: workspace)
+                        Group {
+                            if let choice = workspace.importChoice {
+                                ImportChoicePanel(choice: choice, workspace: workspace)
+                            } else {
+                                ReprocessChoicePanel(rows: workspace.selectedRows, defaultPreset: workspace.preset,
+                                                     close: { workspace.showingReprocess = false },
+                                                     submit: workspace.reprocessSelection)
+                            }
+                        }
                             .transition(reduceMotion ? .opacity : .move(edge: .bottom))
                             .zIndex(1)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .clipped()
-                .animation(importChoiceAnimation, value: workspace.importChoice != nil)
-                .allowsHitTesting(workspace.importChoice != nil)
+                .animation(choicePanelAnimation, value: workspace.showsChoicePanel)
+                .allowsHitTesting(workspace.showsChoicePanel)
+                .tooltipLayer()
             }
         }
         .ignoresSafeArea(.container, edges: .top)

@@ -33,6 +33,7 @@ struct CompressionProgress: Equatable {
     var completed = 0
     let total: Int
     var conversion = false
+    var reprocessing = false
     var cancelling = false
 
     var fraction: Double { Double(completed) / Double(total) }
@@ -50,6 +51,7 @@ struct CompressionBatchSummary {
     var retainedConversions = 0
     var conversion = false
     var target: ImageFormat?
+    var reprocessing = false
     private var converted = 0
     private var inputBytes = 0
     private var resultBytes = 0
@@ -75,6 +77,32 @@ struct CompressionBatchSummary {
         let difference = inputBytes - resultBytes
         let saved = fileSize(abs(difference))
         let amount = difference > 0 ? "共节省 \(saved)" : (difference < 0 ? "体积增加 \(saved)" : "体积无变化")
+
+        if reprocessing {
+            let tone: WorkspaceNotice.Tone = if cancelled || (succeeded == 0 && failed == 0) {
+                .warning
+            } else if succeeded == 0 && minimum == 0 {
+                .failure
+            } else {
+                .success
+            }
+            let title: String
+            if cancelled {
+                title = "重新处理已取消"
+            } else if failed > 0 {
+                title = succeeded + minimum > 0 ? "部分处理成功" : "处理失败"
+            } else {
+                title = "重新处理完成"
+            }
+            let details = [
+                succeeded > 0 ? "\(succeeded) 张图片已更新" : nil,
+                minimum > 0 ? "\(minimum) 张图片体积无变化" : nil,
+                failed > 0 ? "\(failed) 张图片处理失败" : nil,
+                unfinished > 0 ? "\(unfinished) 张图片未完成" : nil
+            ].compactMap { $0 }
+            let detail = details.joined(separator: "，") + "。" + (failed > 0 ? "失败原因可在列表中查看。" : "")
+            return WorkspaceNotice(tone: tone, title: title, detail: detail)
+        }
 
         if cancelled {
             let finished = [succeeded > 0 ? "已成功\(conversion ? "处理" : "压缩") \(succeeded) 张图片" : nil,
@@ -222,7 +250,8 @@ struct WorkspaceFeedbackPresentation: View {
                 .animation(reduceMotion ? nil : .easeOut(duration: progressDuration), value: progress.fraction)
                 .accessibilityHidden(true)
 
-            Text(noticeText(progress.cancelling ? "正在取消…" : "\(progress.conversion ? "转换并压缩" : "压缩")中...\(progress.percentage)%"))
+            let operation = progress.reprocessing ? "重新处理" : (progress.conversion ? "转换并压缩" : "压缩")
+            Text(noticeText(progress.cancelling ? "正在取消…" : "\(operation)中...\(progress.percentage)%"))
                 .foregroundStyle(Palette.primary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)

@@ -60,6 +60,7 @@ enum ImportArtwork: String, CaseIterable {
     case close = "PanelClose", back = "PanelBack", tagArrow = "FormatTagArrow"
     case backHover = "PanelBackHover", backPressed = "PanelBackPressed"
     case closeHover = "PanelCloseHover", closePressed = "PanelClosePressed"
+    case info = "PanelInfo", infoHover = "PanelInfoHover"
 
     private static let images = Dictionary(uniqueKeysWithValues: allCases.compactMap { artwork in
         Bundle.main.url(forResource: artwork.rawValue, withExtension: "svg", subdirectory: "Interface")
@@ -156,7 +157,7 @@ struct ImportChoicePanel: View {
     }
 }
 
-private struct ImportNavigationStyle: ButtonStyle {
+struct ImportNavigationStyle: ButtonStyle {
     let hover: ImportArtwork
     let pressed: ImportArtwork
 

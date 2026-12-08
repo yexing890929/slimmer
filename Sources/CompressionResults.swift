@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum ResultIcon: String, CaseIterable {
-    case clear, restore, refresh, delete, add, loading, success, remind, restored, failed, placeholder, down, up, compare, reveal
+    case clear, restore, refresh, reprocess, delete, add, loading, success, remind, restored, failed, placeholder, down, up, compare, reveal
 
     private var fileExtension: String {
         switch self {
@@ -64,6 +64,7 @@ struct CompressionResults: View {
             .padding(windowInset)
         }
         .onExitCommand {
+            guard !workspace.showsChoicePanel else { return }
             if workspace.activity != nil { workspace.cancel() } else { workspace.clearSelection() }
         }
         .tooltipLayer()
@@ -177,8 +178,10 @@ struct CompressionResults: View {
         HStack(spacing: 4) {
             ResultEditButton(icon: .restore, label: "恢复", enabled: workspace.canRestore,
                              action: workspace.restoreSelection)
-            ResultEditButton(icon: .refresh, label: "再次压缩", enabled: workspace.canRecompress,
+            ResultEditButton(icon: .refresh, label: "再次执行", enabled: workspace.canRecompress,
                              action: workspace.recompressSelection)
+            ResultEditButton(icon: .reprocess, label: "重新处理", enabled: workspace.canReprocessSelection,
+                             action: workspace.chooseReprocess)
             ResultEditButton(icon: .delete, label: "删除", enabled: workspace.canRemove,
                              action: workspace.removeSelection, tooltip: "从列表删除所选记录")
         }
@@ -334,6 +337,7 @@ private struct CompressionResultRow: View {
         return nil
     }
     private var rowHint: String? {
+        if let issue = row.reprocessIssue { return issue }
         if let detail = unsupportedFormatDetail { return detail }
         if let issue = row.writeIssue { return issue.reason }
         if case let .failed(message) = row.stage { return message }
@@ -526,7 +530,11 @@ private struct CompressionResultRow: View {
 
     @ViewBuilder
     private var status: some View {
-        if let detail = unsupportedFormatDetail {
+        if row.reprocessIssue != nil {
+            Text("重新处理失败")
+                .font(.custom("PingFangSC-Regular", size: 14))
+                .foregroundStyle(Palette.failure)
+        } else if let detail = unsupportedFormatDetail {
             Text(detail == "暂不支持动图转换" ? detail : row.stage.label)
                 .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.failure)
