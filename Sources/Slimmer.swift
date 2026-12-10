@@ -116,11 +116,15 @@ final class Workspace: ObservableObject {
     @Published var selection: Set<URL> = []
     @Published var importChoice: ImportChoice?
     @Published var showingReprocess = false
+    @Published var showingAboutProduct = false
     @Published var preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .balanced {
         didSet { UserDefaults.standard.set(preset.rawValue, forKey: "preset") }
     }
     @Published var outputMode = OutputMode(rawValue: UserDefaults.standard.string(forKey: "outputMode") ?? "") ?? .copy {
         didSet { UserDefaults.standard.set(outputMode.rawValue, forKey: "outputMode") }
+    }
+    @Published var appearance = WorkspaceAppearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "") ?? .light {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "appearance") }
     }
     @Published var activity: String?
     @Published private(set) var compressionFeedback: CompressionFeedback?
@@ -155,7 +159,8 @@ final class Workspace: ObservableObject {
     var canRecompress: Bool {
         !busy && rows.contains { selection.contains($0.id) && $0.canRecompress }
     }
-    var showsChoicePanel: Bool { importChoice != nil || showingReprocess }
+    var showsWorkspacePanel: Bool { importChoice != nil || showingReprocess || showingAboutProduct }
+    var canDropOnModeCard: Bool { !busy && importChoice?.isChoosingMode == true }
     var selectedRows: [Row] { rows.filter { selection.contains($0.id) } }
     var canReprocessSelection: Bool { !busy && !selection.isEmpty }
     var canRemove: Bool { !busy && !selection.isEmpty }
@@ -189,8 +194,13 @@ final class Workspace: ObservableObject {
     }
 
     func chooseFiles() {
-        guard !busy, !showsChoicePanel else { return }
+        guard !busy, !showsWorkspacePanel else { return }
         importChoice = .mode
+    }
+
+    func showAboutProduct() {
+        guard !busy, !showsWorkspacePanel else { return }
+        showingAboutProduct = true
     }
 
     func chooseImportMode(_ mode: ImportMode) {
@@ -204,20 +214,37 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func chooseConversionFormat(_ format: ImageFormat) {
-        guard !busy, let choice = importChoice, !choice.isChoosingMode, format.canEncode else { return }
+    func canChooseConversionFormat(_ format: ImageFormat) -> Bool {
+        !busy && importChoice?.isChoosingMode == false && format.canEncode
+    }
+
+    func chooseConversionFormat(_ format: ImageFormat, dropping additionalFiles: AsyncStream<(Int, URL)>? = nil) {
+        guard canChooseConversionFormat(format), let choice = importChoice else { return }
+        var batches: [AsyncStream<(Int, URL)>] = []
+        if case .dropped(let files) = choice { batches.append(files) }
+        if let additionalFiles { batches.append(additionalFiles) }
         importChoice = nil
-        if case .dropped(let urls) = choice {
-            add(urls, convertingTo: format)
-        } else {
+        if batches.isEmpty {
             openFiles(convertingTo: format)
+        } else {
+            addDroppedFiles(batches, convertingTo: format)
         }
     }
 
     func receiveDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
-        guard !busy, !showsChoicePanel else { return }
+        guard !busy, !showsWorkspacePanel else { return }
+        startFileDrop(mode, urls)
+    }
+
+    func receiveModeCardDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
+        guard canDropOnModeCard else { return }
+        if mode == .original { importChoice = nil }
+        startFileDrop(mode, urls)
+    }
+
+    private func startFileDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
         switch mode {
-        case .original: add(urls)
+        case .original: addDroppedFiles([urls])
         case .conversion: importChoice = .dropped(urls)
         }
     }
@@ -236,11 +263,15 @@ final class Workspace: ObservableObject {
         importFiles(convertingTo: target) { urls }
     }
 
-    func add(_ droppedFiles: AsyncStream<(Int, URL)>, convertingTo target: ImageFormat? = nil) {
+    private func addDroppedFiles(_ batches: [AsyncStream<(Int, URL)>], convertingTo target: ImageFormat? = nil) {
         importFiles(convertingTo: target) {
-            var files: [(Int, URL)] = []
-            for await file in droppedFiles { files.append(file) }
-            return files.sorted { $0.0 < $1.0 }.map(\.1)
+            var urls: [URL] = []
+            for batch in batches {
+                var files: [(Int, URL)] = []
+                for await file in batch { files.append(file) }
+                urls.append(contentsOf: files.sorted { $0.0 < $1.0 }.map(\.1))
+            }
+            return urls
         }
     }
 
@@ -315,7 +346,7 @@ final class Workspace: ObservableObject {
     }
 
     func chooseReprocess() {
-        guard canReprocessSelection, !showsChoicePanel else { return }
+        guard canReprocessSelection, !showsWorkspacePanel else { return }
         showingReprocess = true
     }
 
@@ -653,7 +684,7 @@ final class Workspace: ObservableObject {
     }
 
     func export() {
-        guard !showsChoicePanel, !busy, !targets.isEmpty else { return }
+        guard !showsWorkspacePanel, !busy, !targets.isEmpty else { return }
         let work = targets
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -737,19 +768,19 @@ struct Slimmer: App {
             CommandGroup(replacing: .newItem) {
                 Button("添加文件…", action: workspace.chooseFiles)
                     .keyboardShortcut("o")
-                    .disabled(workspace.busy || workspace.showsChoicePanel)
+                    .disabled(workspace.busy || workspace.showsWorkspacePanel)
                 Button("导出…", action: workspace.export)
                     .keyboardShortcut("e")
-                    .disabled(!workspace.showingResults || workspace.showsChoicePanel || workspace.busy || workspace.targets.isEmpty)
+                    .disabled(!workspace.showingResults || workspace.showsWorkspacePanel || workspace.busy || workspace.targets.isEmpty)
                 Button("取消压缩", action: workspace.cancel)
                     .keyboardShortcut(.escape, modifiers: [])
                     .disabled(workspace.activity == nil)
             }
             CommandGroup(after: .pasteboard) {
                 Button("选择全部图片", action: workspace.selectAll)
-                    .disabled(!workspace.showingResults || workspace.showsChoicePanel)
+                    .disabled(!workspace.showingResults || workspace.showsWorkspacePanel)
                 Button("删除所选记录", action: workspace.removeSelection)
-                    .disabled(!workspace.showingResults || workspace.showsChoicePanel || !workspace.canRemove)
+                    .disabled(!workspace.showingResults || workspace.showsWorkspacePanel || !workspace.canRemove)
             }
         }
     }
@@ -757,13 +788,15 @@ struct Slimmer: App {
 
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropLocation: CGPoint?
+    @State private var homePointer: CGPoint?
     @State private var compared: Row?
 
-    private var choicePanelAnimation: Animation {
+    private var workspacePanelAnimation: Animation {
         if reduceMotion { return .easeInOut(duration: 0.18) }
-        if workspace.showsChoicePanel {
+        if workspace.showsWorkspacePanel {
             return .timingCurve(0.30, 0.04, 0.20, 1, duration: 0.28)
         }
         return .timingCurve(0.42, 0.05, 0.78, 0.60, duration: 0.26)
@@ -777,7 +810,7 @@ struct WorkspaceView: View {
                     CompressionResults(workspace: workspace) { compared = $0 }
                 } else {
                     ZStack(alignment: .topTrailing) {
-                        emptyState
+                        emptyState(size: geometry.size)
                         WorkspaceMenus(workspace: workspace)
                     }
                     .tooltipLayer()
@@ -788,7 +821,7 @@ struct WorkspaceView: View {
             }
             .onDrop(of: [.fileURL], delegate: WorkspaceFileDrop(
                 location: $dropLocation, size: geometry.size,
-                canDrop: { !workspace.busy && !workspace.showsChoicePanel }, accept: workspace.receiveDrop
+                canDrop: { !workspace.busy && !workspace.showsWorkspacePanel }, accept: workspace.receiveDrop
             ))
             .overlay(alignment: .bottom) {
                 WorkspaceFeedbackPresentation(
@@ -797,11 +830,11 @@ struct WorkspaceView: View {
                     cancel: workspace.cancel, dismiss: workspace.dismissFeedback
                 )
             }
-            .accessibilityHidden(workspace.showsChoicePanel)
+            .accessibilityHidden(workspace.showsWorkspacePanel)
             .overlay(alignment: .bottom) {
                 ZStack(alignment: .bottom) {
-                    if workspace.showsChoicePanel {
-                        Color.black.opacity(0.30)
+                    if workspace.showsWorkspacePanel {
+                        Color.black.opacity(colorScheme == .dark ? 0.55 : 0.30)
                             .ignoresSafeArea()
                             .accessibilityHidden(true)
                             .onTapGesture {}
@@ -809,6 +842,9 @@ struct WorkspaceView: View {
                         Group {
                             if let choice = workspace.importChoice {
                                 ImportChoicePanel(choice: choice, workspace: workspace)
+                            } else if workspace.showingAboutProduct {
+                                AboutProductPanel(close: { workspace.showingAboutProduct = false })
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 ReprocessChoicePanel(rows: workspace.selectedRows, defaultPreset: workspace.preset,
                                                      close: { workspace.showingReprocess = false },
@@ -821,20 +857,25 @@ struct WorkspaceView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .clipped()
-                .animation(choicePanelAnimation, value: workspace.showsChoicePanel)
-                .allowsHitTesting(workspace.showsChoicePanel)
+                .animation(workspacePanelAnimation, value: workspace.showsWorkspacePanel)
+                .allowsHitTesting(workspace.showsWorkspacePanel)
                 .tooltipLayer()
             }
         }
         .ignoresSafeArea(.container, edges: .top)
         .tint(Palette.primary)
         .background { WorkspaceWindow() }
-        .preferredColorScheme(.light)
+        .onChange(of: workspace.appearance, initial: true) { _, appearance in
+            // A nil override lets AppKit and SwiftUI inherit the system appearance.
+            let native = appearance.nativeAppearance
+            if NSApp.appearance?.name != native?.name { NSApp.appearance = native }
+        }
         .onChange(of: workspace.busy) { _, busy in
             if busy { dropLocation = nil }
         }
         .onChange(of: workspace.showingResults) {
             dropLocation = nil
+            homePointer = nil
         }
         .task(id: dropLocation != nil) {
             // SwiftUI can omit an exit callback when a drag ends without a drop.
@@ -857,28 +898,34 @@ struct WorkspaceView: View {
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 32) {
-            VStack(spacing: 8) {
-                Text("拖入图片或文件夹，轻松瘦身不翻车")
-                    .font(.custom("PingFangSC-Medium", size: 24))
-                    .foregroundStyle(Palette.primary)
-                    .frame(height: 34)
-                Text("JPEG / PNG / GIF / WebP / HEIC")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Palette.secondary)
-                    .frame(height: 17)
-            }
+    private func emptyState(size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            HomeFileCharacters(pointer: homePointer, isVisible: !workspace.showsWorkspacePanel && dropLocation == nil)
+                .padding(.bottom, 24)
+            Text("拖入图片或文件夹，轻松瘦身不翻车")
+                .font(.custom("PingFangSC-Medium", size: 24))
+                .foregroundStyle(Palette.primary)
+                .frame(height: 34)
+                .padding(.bottom, 40)
             Button(action: workspace.chooseFiles) {
                 Text("添加文件")
                     .font(.custom("PingFangSC-Regular", size: 16))
-                    .foregroundStyle(.white)
                     .frame(width: 232, height: 56)
             }
             .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 28, showsShadow: false))
             .disabled(workspace.busy)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .coordinateSpace(name: HomeFileCharacters.coordinateSpace)
+        .onContinuousHover { phase in
+            switch phase {
+            case let .active(point):
+                let inside = CGRect(origin: .zero, size: size).contains(point)
+                homePointer = !reduceMotion && inside ? point : nil
+            case .ended: homePointer = nil
+            }
+        }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 6) {
                 if let activity = workspace.activity {

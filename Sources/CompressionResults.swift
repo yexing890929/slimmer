@@ -20,10 +20,21 @@ enum ResultIcon: String, CaseIterable {
     })
 
     func view(tint: Color? = nil) -> some View {
-        Group {
+        let statusTint: Color? = switch self {
+        case .success: Palette.compressionSuccess
+        case .remind: Palette.warning
+        case .restored: Palette.restored
+        case .failed: Palette.failure
+        default: nil
+        }
+        let tint = tint ?? statusTint ?? (self == .placeholder ? Palette.tertiary : nil)
+        return Group {
             if let image = Self.images[self] {
                 if let tint {
                     Image(nsImage: image).renderingMode(.template).foregroundStyle(tint)
+                        .background {
+                            if statusTint != nil { StatusSymbolBackground(diameter: 12) }
+                        }
                 } else {
                     Image(nsImage: image)
                 }
@@ -33,15 +44,27 @@ enum ResultIcon: String, CaseIterable {
     }
 }
 
+struct StatusSymbolBackground: View {
+    let diameter: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if colorScheme == .dark {
+            Circle().fill(Palette.darkStatusSymbol).frame(width: diameter, height: diameter)
+        }
+    }
+}
+
 struct CompressionResults: View {
     @ObservedObject var workspace: Workspace
     let compare: (Row) -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     fileprivate static let rowHeight: CGFloat = 56
     private let rowSpacing: CGFloat = 6
     private let listTopInset: CGFloat = 38
     private let windowInset: CGFloat = 12
-    private let toolbarHeight: CGFloat = 44
+    private let toolbarHeight = WorkspaceActionButton.height
     private let listBottomClearance: CGFloat = 12
 
     var body: some View {
@@ -57,14 +80,14 @@ struct CompressionResults: View {
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.secondary)
                         .padding(.horizontal, 12).padding(.vertical, 5)
-                        .background(.white, in: Capsule())
+                        .background(Palette.raisedSurface, in: Capsule())
                 }
                 toolbar
             }
             .padding(windowInset)
         }
         .onExitCommand {
-            guard !workspace.showsChoicePanel else { return }
+            guard !workspace.showsWorkspacePanel else { return }
             if workspace.activity != nil { workspace.cancel() } else { workspace.clearSelection() }
         }
         .tooltipLayer()
@@ -134,28 +157,9 @@ struct CompressionResults: View {
             Spacer()
 
             if workspace.showsExport {
-                Button(action: workspace.export) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(exportTitle)
-                        if showsExportCount {
-                            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
-                                Text(verbatim: "(")
-                                Text(verbatim: String(exportCount))
-                                    .font(.system(size: 14, weight: .regular))
-                                Text(verbatim: ")")
-                            }
-                            .fixedSize()
-                        }
-                    }
-                    .font(.custom("PingFangSC-Regular", size: 14))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(width: 128, height: toolbarHeight)
-                }
-                .accessibilityLabel(showsExportCount ? "\(exportTitle) (\(exportCount))" : exportTitle)
-                .buttonStyle(WorkspaceControlStyle(.action, cornerRadius: 22))
-                .disabled(!canExport)
+                WorkspaceActionButton(title: exportTitle, count: showsExportCount ? exportCount : nil,
+                                      action: workspace.export)
+                    .disabled(!canExport)
             }
         }
         .overlay(alignment: workspace.showsExport ? .center : .trailing) {
@@ -187,13 +191,13 @@ struct CompressionResults: View {
         }
         .padding(4)
         .background {
-            toolbarSurface(Capsule(), fill: .white, border: Palette.resultsControlBorder)
+            toolbarSurface(Capsule(), fill: Palette.surface, border: Palette.border)
         }
     }
 
     private func toolbarSurface<S: InsettableShape>(_ shape: S, fill: Color, border: Color = .clear) -> some View {
         shape.fill(fill)
-            .shadow(color: Palette.primary.opacity(0.08), radius: 6, y: 2)
+            .shadow(color: colorScheme == .dark ? .black.opacity(0.25) : Palette.primary.opacity(0.08), radius: 6, y: 2)
             .overlay { shape.strokeBorder(border, lineWidth: 0.5) }
     }
 }
@@ -319,6 +323,7 @@ private struct ResultEditButton: View {
 }
 
 private struct CompressionResultRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     let row: Row
     let selected: Bool
     let outputMode: OutputMode
@@ -353,10 +358,10 @@ private struct CompressionResultRow: View {
         .padding(.trailing, 12)
         .background {
             let shape = RoundedRectangle(cornerRadius: 12)
-            shape.fill(hovering && !selected ? Palette.resultsRowHover : .white)
+            shape.fill(hovering && !selected ? Palette.resultsRowHover : Palette.surface)
             if selected {
-                shape.fill(Palette.compressionSuccess.opacity(0.20))
-                shape.strokeBorder(Palette.compressionSuccess.opacity(0.30), lineWidth: 1)
+                shape.fill(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.16 : 0.20))
+                shape.strokeBorder(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.42 : 0.30), lineWidth: 1)
             } else {
                 shape.fill(Palette.compressionSuccess.opacity(showCompletion ? 0.1 : 0))
             }
@@ -401,7 +406,7 @@ private struct CompressionResultRow: View {
                     if let (from, to) = formatChange {
                         HStack(spacing: 2) {
                             Text(from.rawValue)
-                            ImportArtwork.tagArrow.view().rotationEffect(.degrees(90))
+                            ImportArtwork.tagArrow.view(tint: Palette.compressionSuccess).rotationEffect(.degrees(90))
                                 .frame(width: 8, height: 16)
                             Text(to.rawValue)
                         }
@@ -409,7 +414,7 @@ private struct CompressionResultRow: View {
                         .foregroundStyle(Palette.compressionSuccess)
                         .padding(.horizontal, 4)
                         .frame(height: 18)
-                        .background(Palette.compressionSuccess.opacity(0.20), in: .rect(cornerRadius: 4))
+                        .background(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.10 : 0.20), in: .rect(cornerRadius: 4))
                         .fixedSize()
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("\(from.rawValue) 转为 \(to.rawValue)")
@@ -492,7 +497,7 @@ private struct CompressionResultRow: View {
         default: false
         }
         return ZStack {
-            failedPlaceholder ? Palette.canvas : Palette.menuHover
+            failedPlaceholder ? Palette.panel : Palette.thumbnail
             if let image = row.thumbnail {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else {
@@ -503,7 +508,7 @@ private struct CompressionResultRow: View {
         .clipShape(.rect(cornerRadius: 4))
         .overlay {
             RoundedRectangle(cornerRadius: 4)
-                .strokeBorder(Palette.resultsPlaceholderBorder, lineWidth: 0.5)
+                .strokeBorder(Palette.border, lineWidth: 0.5)
         }
         .accessibilityHidden(true)
     }
@@ -513,10 +518,10 @@ private struct CompressionResultRow: View {
         switch row.stage {
         case .queued, .running:
             if reduceMotion {
-                ResultIcon.loading.view()
+                ResultIcon.loading.view(tint: colorScheme == .dark ? Palette.secondary : nil)
             } else {
                 TimelineView(.animation) { context in
-                    ResultIcon.loading.view().rotationEffect(.degrees(
+                    ResultIcon.loading.view(tint: colorScheme == .dark ? Palette.secondary : nil).rotationEffect(.degrees(
                         context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360
                     ))
                 }

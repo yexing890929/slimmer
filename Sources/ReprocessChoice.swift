@@ -6,6 +6,7 @@ struct ReprocessChoicePanel: View {
     let close: () -> Void
     let submit: (ReprocessSettings) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var settings = ReprocessSettings()
     @State private var hoveringInfo = false
 
@@ -53,51 +54,48 @@ struct ReprocessChoicePanel: View {
             }
             .frame(height: 44)
             current(Text("当前画质：" + currentPresets))
-            Button { submit(settings) } label: {
-                countedTitle("重新处理", weight: .regular)
-                    .foregroundStyle(.white)
-                    .frame(width: 128, height: 44)
+            WorkspaceActionButton(title: "重新处理", count: rows.count) {
+                submit(settings)
             }
-            .buttonStyle(WorkspaceControlStyle(.action))
             .disabled(!settings.hasChanges)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.bottom, 12)
         }
         .padding(.horizontal, 12)
         .foregroundStyle(Palette.primary)
-        .background(Palette.canvas, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+        .background(Palette.panel, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            countedTitle("重新处理所选图片", weight: .medium)
+            headerTitle
                 .accessibilityAddTraits(.isHeader)
-            (hoveringInfo ? ImportArtwork.infoHover : .info).view()
+            let lightHover = hoveringInfo && colorScheme == .light
+            (lightHover ? ImportArtwork.infoHover : .info).view(tint: lightHover ? nil : Palette.secondary)
                 .frame(width: 24, height: 24)
+                .background {
+                    if hoveringInfo && colorScheme == .dark { Circle().fill(Palette.controlHover) }
+                }
                 .contentShape(Rectangle())
                 .onHover { hoveringInfo = $0 }
                 .accessibilityLabel("选择原图进行处理")
                 .hoverTooltip("选择原图进行处理", isHovered: hoveringInfo)
                 .padding(.horizontal, -4)
             Spacer()
-            Button(action: close) { ImportArtwork.close.view() }
-                .buttonStyle(ImportNavigationStyle(hover: .closeHover, pressed: .closePressed))
-                .accessibilityLabel("关闭")
-                .keyboardShortcut(.cancelAction)
+            WorkspacePanelCloseButton(action: close)
                 .padding(.trailing, -7)
         }
         .frame(height: 44)
     }
 
-    private func countedTitle(_ title: String, weight: Font.Weight) -> some View {
-        let pingFang = Font.custom(weight == .medium ? "PingFangSC-Medium" : "PingFangSC-Regular", size: 14)
-        return HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(title + " (")
-                .font(pingFang)
+    private var headerTitle: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text("重新处理所选图片 (")
             Text(rows.count, format: .number)
-                .font(.system(size: 14, weight: weight))
-            Text(")").font(pingFang)
+                .font(.system(size: 14, weight: .medium))
+            Text(")")
         }
+        .font(.custom("PingFangSC-Medium", size: 14))
         .accessibilityElement(children: .combine)
     }
 
@@ -145,16 +143,17 @@ private struct ReprocessOptionStyle: ButtonStyle {
         let selected: Bool
         let pressed: Bool
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.colorScheme) private var colorScheme
         @State private var hovered = false
 
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: 8, style: .circular)
             label
                 .background {
-                    shape.fill(enabled && hovered && !selected ? Palette.resultsRowHover : .white)
+                    shape.fill(enabled && hovered && !selected ? Palette.resultsRowHover : Palette.surface)
                     if selected {
-                        shape.fill(Palette.compressionSuccess.opacity(0.20))
-                        shape.strokeBorder(Palette.compressionSuccess.opacity(0.30), lineWidth: 1)
+                        shape.fill(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.16 : 0.20))
+                        shape.strokeBorder(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.42 : 0.30), lineWidth: 1)
                     }
                     if pressed { shape.fill(Palette.primary.opacity(0.05)) }
                 }

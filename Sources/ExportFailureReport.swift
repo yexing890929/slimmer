@@ -23,6 +23,9 @@ struct ExportFailureReport: View {
             HStack(spacing: 12) {
                 if let icon = Self.failureIcon {
                     Image(nsImage: icon)
+                        .renderingMode(.template)
+                        .foregroundStyle(Palette.failure)
+                        .background { StatusSymbolBackground(diameter: 18) }
                         .accessibilityHidden(true)
                 }
                 Text(title)
@@ -59,7 +62,6 @@ struct ExportFailureReport: View {
             Button(action: dismiss) {
                 Text("我知道了")
                     .font(.custom("PingFangSC-Regular", size: 12))
-                    .foregroundStyle(.white)
                     .frame(width: 96, height: 38)
             }
             .buttonStyle(WorkspaceControlStyle(.action))
@@ -69,7 +71,7 @@ struct ExportFailureReport: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
         .frame(width: 460)
-        .presentationBackground(.white)
+        .presentationBackground(Palette.raisedSurface)
         .presentationCornerRadius(24)
     }
 }

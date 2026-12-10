@@ -101,8 +101,7 @@ struct ImportChoicePanel: View {
                     .font(.custom("PingFangSC-Medium", size: 14))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                navigationButton(.close, hover: .closeHover, pressed: .closePressed, title: "关闭") { workspace.importChoice = nil }
-                    .keyboardShortcut(.cancelAction)
+                WorkspacePanelCloseButton { workspace.importChoice = nil }
             }
             .padding(.leading, choice.canGoBack ? 5 : 12)
             .padding(.trailing, 5)
@@ -110,13 +109,16 @@ struct ImportChoicePanel: View {
             ZStack(alignment: .top) {
                 HStack(spacing: 8) {
                     if choice.isChoosingMode {
-                        modeButton(.original)
-                        modeButton(.conversion)
+                        modeCard(.original)
+                        modeCard(.conversion)
                     } else {
                         ForEach(ImageFormat.conversionTargets, id: \.self) { format in
-                            Button { workspace.chooseConversionFormat(format) } label: {
+                            ImportChoiceCard(
+                                canDrop: { workspace.canChooseConversionFormat(format) },
+                                select: { workspace.chooseConversionFormat(format) },
+                                drop: { workspace.chooseConversionFormat(format, dropping: $0) }
+                            ) {
                                 Text(format.rawValue).font(.system(size: 14))
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
                             .buttonStyle(ImportCardStyle())
                             .disabled(!format.canEncode)
@@ -136,28 +138,63 @@ struct ImportChoicePanel: View {
                        value: choice.isChoosingMode)
         }
         .foregroundStyle(Palette.primary)
-        .background(Palette.canvas, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+        .background(Palette.panel, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
     }
 
-    private func modeButton(_ mode: ImportMode) -> some View {
-        Button { workspace.chooseImportMode(mode) } label: {
+    private func modeCard(_ mode: ImportMode) -> some View {
+        ImportChoiceCard(
+            artwork: mode,
+            canDrop: { workspace.canDropOnModeCard },
+            select: { workspace.chooseImportMode(mode) },
+            drop: { workspace.receiveModeCardDrop(mode, $0) }
+        ) {
             ImportModeLabel(mode: mode, outputMode: workspace.outputMode, titleSize: 14)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .buttonStyle(ImportCardStyle(artwork: mode))
     }
 
     private func navigationButton(_ icon: ImportArtwork, hover: ImportArtwork, pressed: ImportArtwork,
                                   title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            icon.view()
+            icon.view(tint: Palette.primary)
         }
         .buttonStyle(ImportNavigationStyle(hover: hover, pressed: pressed))
         .accessibilityLabel(title)
     }
 }
 
-struct ImportNavigationStyle: ButtonStyle {
+private struct ImportChoiceCard<Label: View>: View {
+    var artwork: ImportMode? = nil
+    let canDrop: () -> Bool
+    let select: () -> Void
+    let drop: (AsyncStream<(Int, URL)>) -> Void
+    @ViewBuilder let label: () -> Label
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        Button(action: select) {
+            label().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .buttonStyle(ImportCardStyle(artwork: artwork, isDropTargeted: isDropTargeted))
+        .onDrop(of: [.fileURL], delegate: ImportCardDrop(
+            isTargeted: $isDropTargeted, canDrop: canDrop, accept: drop
+        ))
+    }
+}
+
+struct WorkspacePanelCloseButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ImportArtwork.close.view(tint: Palette.primary)
+        }
+        .buttonStyle(ImportNavigationStyle(hover: .closeHover, pressed: .closePressed))
+        .accessibilityLabel("关闭")
+        .keyboardShortcut(.cancelAction)
+    }
+}
+
+private struct ImportNavigationStyle: ButtonStyle {
     let hover: ImportArtwork
     let pressed: ImportArtwork
 
@@ -170,20 +207,28 @@ struct ImportNavigationStyle: ButtonStyle {
         let hover: ImportArtwork
         let pressed: ImportArtwork
         let isPressed: Bool
+        @Environment(\.colorScheme) private var colorScheme
         @State private var isHovered = false
 
         var body: some View {
             label
                 .frame(width: 34, height: 34)
-                .overlay {
-                    Group {
-                        if isPressed {
-                            pressed.view()
-                        } else if isHovered {
-                            hover.view()
-                        }
+                .background {
+                    if colorScheme == .dark && (isPressed || isHovered) {
+                        Circle().fill(isPressed ? Palette.controlPressed : Palette.controlHover)
                     }
-                    .allowsHitTesting(false)
+                }
+                .overlay {
+                    if colorScheme == .light {
+                        Group {
+                            if isPressed {
+                                pressed.view()
+                            } else if isHovered {
+                                hover.view()
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
                 }
                 .contentShape(Rectangle())
                 .onHover { isHovered = $0 }
@@ -193,34 +238,44 @@ struct ImportNavigationStyle: ButtonStyle {
 
 private struct ImportCardStyle: ButtonStyle {
     var artwork: ImportMode?
+    var isDropTargeted = false
 
     func makeBody(configuration: Configuration) -> some View {
-        Card(label: configuration.label, artwork: artwork, pressed: configuration.isPressed)
+        Card(label: configuration.label, artwork: artwork, pressed: configuration.isPressed, isDropTargeted: isDropTargeted)
     }
 
     private struct Card<Label: View>: View {
         let label: Label
         let artwork: ImportMode?
         let pressed: Bool
+        let isDropTargeted: Bool
+        @Environment(\.colorScheme) private var colorScheme
         @Environment(\.isEnabled) private var enabled
         @State private var hovered = false
 
         var body: some View {
-            let active = enabled && (hovered || pressed)
+            let active = enabled && (hovered || pressed || isDropTargeted)
             let shape = RoundedRectangle(cornerRadius: 12)
             label
                 .background {
                     let opacity = pressed ? 0.08 : 0.15
-                    shape.fill(active ? Palette.compressionSuccess.opacity(opacity) : .white)
+                    shape.fill(active ? Palette.compressionSuccess.opacity(opacity) : Palette.surface)
                     if let artwork {
                         switch artwork {
                         case .original:
-                            (active ? ImportArtwork.compressionActive : .compression).view()
+                            if active && colorScheme == .dark {
+                                ImportArtwork.compression.view(tint: Palette.compressionSuccess.opacity(0.08))
+                            } else {
+                                (active ? ImportArtwork.compressionActive : .compression)
+                                    .view(tint: active ? Palette.compressionSuccess : Palette.modeArtwork)
+                            }
                         case .conversion:
-                            ImportArtwork.conversion.view(tint: active ? Palette.compressionSuccess.opacity(0.12) : nil)
+                            let artworkOpacity = colorScheme == .dark && !pressed ? 0.08 : 0.12
+                            ImportArtwork.conversion
+                                .view(tint: active ? Palette.compressionSuccess.opacity(artworkOpacity) : Palette.modeArtwork)
                         }
                     }
-                    shape.strokeBorder(Palette.compressionSuccess.opacity(active ? 0.20 : 0), lineWidth: 1)
+                    shape.strokeBorder(Palette.compressionSuccess.opacity(active ? (colorScheme == .dark ? 0.28 : 0.20) : 0), lineWidth: 1)
                 }
                 .contentShape(shape)
                 .opacity(enabled ? 1 : 0.45)

@@ -130,6 +130,8 @@ private struct TooltipBubble: View {
     let availableWidth: CGFloat
     private let textInset: CGFloat = 8
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var textWidth: CGFloat {
         let font = NSFont.systemFont(ofSize: 11, weight: .regular)
         let width = (text as NSString).size(withAttributes: [.font: font]).width
@@ -142,18 +144,18 @@ private struct TooltipBubble: View {
             if !above { arrow }
             Text(verbatim: text)
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(.white)
+                .foregroundStyle(Palette.onPrimary)
                 .lineLimit(3)
                 .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: textWidth, alignment: .leading)
                 .padding(.horizontal, textInset)
                 .padding(.vertical, 5)
-                .background(Palette.tooltipBackground, in: RoundedRectangle(cornerRadius: 5))
+                .background(Palette.primary, in: RoundedRectangle(cornerRadius: 5))
             if above { arrow }
         }
         .compositingGroup()
-        .shadow(color: .black.opacity(0.20), radius: 5, y: 2)
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.20), radius: 5, y: 2)
         .padding(Self.shadowPadding)
         .accessibilityHidden(true)
     }
@@ -165,7 +167,7 @@ private struct TooltipBubble: View {
             path.addLine(to: CGPoint(x: 6, y: 6))
             path.closeSubpath()
         }
-        .fill(Palette.tooltipBackground)
+        .fill(Palette.primary)
         .frame(width: 12, height: 6)
         .scaleEffect(x: 1, y: above ? 1 : -1)
         .offset(x: arrowOffset)

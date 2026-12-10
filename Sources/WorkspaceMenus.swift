@@ -1,6 +1,26 @@
 import AppKit
 import SwiftUI
 
+enum WorkspaceAppearance: String, CaseIterable {
+    case system, light, dark
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色模式"
+        case .dark: "深色模式"
+        }
+    }
+
+    var nativeAppearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
 extension Preset {
     var menuTitle: String {
         switch self {
@@ -28,7 +48,7 @@ private enum WorkspaceIcon: String, CaseIterable {
         Group {
             if let image = Self.images[self] {
                 Image(nsImage: image)
-                    .renderingMode(self == .settings ? .original : .template)
+                    .renderingMode(.template)
                     .foregroundStyle(Palette.primary)
             }
         }
@@ -55,12 +75,16 @@ struct WorkspaceMenus: View {
     private enum Section: String {
         case output = "输出模式"
         case quality = "压缩质量"
+        case appearance = "外观设置"
     }
 
     @ObservedObject var workspace: Workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var menu: Menu?
     @State private var section: Section?
     @State private var hover: Section?
+    @State private var hoveringAbout = false
     @State private var windowID: ObjectIdentifier?
     private let windowInset: CGFloat = 12
     private let presets: [Preset] = [.compact, .balanced, .quality]
@@ -159,14 +183,62 @@ struct WorkspaceMenus: View {
         menuSurface(shadowOffset: 2) {
             sectionRow(.output)
             sectionRow(.quality)
+            sectionRow(.appearance)
+            Rectangle()
+                .fill(Palette.border)
+                .frame(width: 112, height: 1)
+                .padding(.vertical, 4)
+                .accessibilityHidden(true)
+            aboutRow
         }
         .background {
             if let section {
-                SettingsFlyout(height: section == .output ? 80 : 116) {
-                    Group {
-                        if section == .output { outputMenu } else { qualityMenu(shadowOffset: 2) }
+                SettingsFlyout(height: section == .output ? 80 : 116, colorScheme: colorScheme) {
+                    switch section {
+                    case .output: outputMenu
+                    case .quality: qualityMenu(shadowOffset: 2)
+                    case .appearance: appearanceMenu
                     }
                 }
+            }
+        }
+    }
+
+    private var aboutRow: some View {
+        Button {
+            close()
+            workspace.showAboutProduct()
+        } label: {
+            settingsLabel("关于产品", showsArrow: false)
+        }
+        .buttonStyle(MenuRowStyle(highlighted: hoveringAbout))
+        .onHover { inside in
+            hoveringAbout = inside
+            if inside {
+                hover = nil
+                section = nil
+            }
+        }
+    }
+
+    private var appearanceMenu: some View {
+        menuSurface(shadowOffset: 2) {
+            ForEach(WorkspaceAppearance.allCases, id: \.self) { appearance in
+                ChoiceRow(title: appearance.title, selected: appearance == workspace.appearance) {
+                    selectAppearance(appearance)
+                }
+            }
+        }
+    }
+
+    private func selectAppearance(_ appearance: WorkspaceAppearance) {
+        let window = NSApp.windows.first { ObjectIdentifier($0) == windowID }
+        close()
+        guard workspace.appearance != appearance else { return }
+        // Let the settings menu close before capturing the outgoing appearance.
+        DispatchQueue.main.async {
+            AppearanceReveal.change(to: appearance.nativeAppearance, in: reduceMotion ? nil : window) {
+                workspace.appearance = appearance
             }
         }
     }
@@ -175,15 +247,7 @@ struct WorkspaceMenus: View {
         Button {
             section = item
         } label: {
-            HStack {
-                Text(item.rawValue)
-                Spacer(minLength: 0)
-                WorkspaceIcon.arrow.view.rotationEffect(.degrees(90))
-            }
-            .font(.custom("PingFangSC-Regular", size: 14))
-            .foregroundStyle(Palette.primary)
-            .padding(.horizontal, 12)
-            .frame(width: 136, height: 36)
+            settingsLabel(item.rawValue, showsArrow: true)
         }
         .buttonStyle(MenuRowStyle(highlighted: (hover ?? section) == item))
         .onHover { inside in
@@ -197,12 +261,24 @@ struct WorkspaceMenus: View {
         .accessibilityValue(section == item ? "已展开" : "已收起")
     }
 
+    private func settingsLabel(_ title: String, showsArrow: Bool) -> some View {
+        HStack {
+            Text(title)
+            Spacer(minLength: 0)
+            if showsArrow { WorkspaceIcon.arrow.view.rotationEffect(.degrees(90)) }
+        }
+        .font(.custom("PingFangSC-Regular", size: 14))
+        .foregroundStyle(Palette.primary)
+        .padding(.horizontal, 12)
+        .frame(width: 136, height: 36)
+    }
+
     private func menuSurface<Content: View>(shadowOffset: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
         VStack(spacing: 0, content: content)
             .padding(4)
             .background {
-                RoundedRectangle(cornerRadius: 22).fill(.white)
-                    .shadow(color: .black.opacity(0.05), radius: 12, y: shadowOffset)
+                RoundedRectangle(cornerRadius: 22).fill(Palette.raisedSurface)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 12, y: shadowOffset)
             }
     }
 
@@ -216,6 +292,7 @@ struct WorkspaceMenus: View {
         menu = nil
         section = nil
         hover = nil
+        hoveringAbout = false
     }
 }
 
@@ -269,7 +346,7 @@ struct WorkspaceWindow: NSViewRepresentable {
                 window.acceptsMouseMovedEvents = true
                 window.titlebarAppearsTransparent = true
                 window.titlebarSeparatorStyle = .none
-                window.backgroundColor = NSColor(Palette.canvas)
+                window.backgroundColor = Palette.windowBackground
                 for type in Self.buttonTypes {
                     window.standardWindowButton(type)?.isHidden = false
                 }
@@ -313,13 +390,14 @@ private struct MenuWindowObserver: NSViewRepresentable {
 // A child panel lets the submenu extend past the window edge without clipping.
 private struct SettingsFlyout<Content: View>: NSViewRepresentable {
     let height: CGFloat
+    let colorScheme: ColorScheme
     @ViewBuilder let content: () -> Content
 
     func makeNSView(context: Context) -> AnchorView { AnchorView() }
 
     func updateNSView(_ view: AnchorView, context: Context) {
         view.height = height
-        view.host.rootView = AnyView(content())
+        view.host.rootView = AnyView(content().environment(\.colorScheme, colorScheme))
         view.updatePanel()
     }
 

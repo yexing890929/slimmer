@@ -53,22 +53,7 @@ struct WorkspaceFileDrop: DropDelegate {
     func performDrop(info: DropInfo) -> Bool {
         location = nil
         guard canDrop(), let mode = FileDropRegion.mode(at: info.location, in: size) else { return false }
-        let providers = info.itemProviders(for: [.fileURL])
-        guard !providers.isEmpty else { return false }
-        let urls = AsyncStream<(Int, URL)> { continuation in
-            let transfers = DispatchGroup()
-            for (index, provider) in providers.enumerated() {
-                transfers.enter()
-                // Start reading while the system is granting access to the drop items.
-                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
-                    defer { transfers.leave() }
-                    if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
-                        continuation.yield((index, url))
-                    }
-                }
-            }
-            transfers.notify(queue: .main) { continuation.finish() }
-        }
+        guard let urls = droppedFileURLs(from: info) else { return false }
         accept(mode, urls)
         return true
     }
@@ -78,7 +63,58 @@ struct WorkspaceFileDrop: DropDelegate {
     }
 }
 
+struct ImportCardDrop: DropDelegate {
+    @Binding var isTargeted: Bool
+    let canDrop: () -> Bool
+    let accept: (AsyncStream<(Int, URL)>) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        canDrop() && info.hasItemsConforming(to: [.fileURL])
+    }
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = validateDrop(info: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let allowed = validateDrop(info: info)
+        isTargeted = allowed
+        return DropProposal(operation: allowed ? .copy : .forbidden)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard canDrop(), let urls = droppedFileURLs(from: info) else { return false }
+        accept(urls)
+        return true
+    }
+}
+
+private func droppedFileURLs(from info: DropInfo) -> AsyncStream<(Int, URL)>? {
+    let providers = info.itemProviders(for: [.fileURL])
+    guard !providers.isEmpty else { return nil }
+    return AsyncStream { continuation in
+        let transfers = DispatchGroup()
+        for (index, provider) in providers.enumerated() {
+            transfers.enter()
+            // Start reading while the system is granting access to the drop items.
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                defer { transfers.leave() }
+                if let data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+                    continuation.yield((index, url))
+                }
+            }
+        }
+        transfers.notify(queue: .main) { continuation.finish() }
+    }
+}
+
 struct FileDropFeedback: View {
+    @Environment(\.colorScheme) private var colorScheme
     let location: CGPoint
     let size: CGSize
     let outputMode: OutputMode
@@ -105,16 +141,23 @@ struct FileDropFeedback: View {
             shape.fill(Palette.compressionSuccess.opacity(active ? 0.15 : 0.08))
             if active, let glow = Self.glow {
                 GeometryReader { _ in
-                    Image(nsImage: glow).frame(width: 400, height: 400)
+                    Image(nsImage: glow)
+                        .renderingMode(colorScheme == .dark ? .template : .original)
+                        .foregroundStyle(Palette.compressionSuccess)
+                        .opacity(colorScheme == .dark ? 0.57 : 1)
+                        .frame(width: 400, height: 400)
                         .position(x: location.x - frame.minX, y: location.y - frame.minY + 14)
                 }
                 .clipShape(shape)
             }
-            (mode == .original ? ImportArtwork.dropCompression : .dropConversion).view()
+            (mode == .original ? ImportArtwork.dropCompression : .dropConversion)
+                .view(tint: Palette.compressionSuccess)
+                // The SVGs carry 10% opacity. Scale that to 8% in dark mode.
+                .opacity(colorScheme == .dark ? 0.8 : 1)
             ImportModeLabel(mode: mode, outputMode: outputMode, titleSize: 18)
         }
         .frame(width: frame.width, height: frame.height)
-        .overlay { shape.strokeBorder(Palette.compressionSuccess.opacity(0.20), lineWidth: 1) }
+        .overlay { shape.strokeBorder(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.28 : 0.20), lineWidth: 1) }
         .position(x: frame.midX, y: frame.midY)
     }
 }

@@ -16,7 +16,7 @@ enum PNGMethod: Sendable {
 
 enum PNGCompression {
     static func optimize(_ original: Data, image: CGImage, properties: [CFString: Any], preset: Preset,
-                         tools: Bundle, generatedForConversion: Bool = false) throws -> (bytes: Data, method: PNGMethod) {
+                         tools: Bundle, conversionSourceSize: Int? = nil) throws -> (bytes: Data, method: PNGMethod) {
         guard let optimizer = tools.url(forAuxiliaryExecutable: "oxipng") else {
             throw FileIssue("应用内的 PNG 优化器不可用")
         }
@@ -38,7 +38,7 @@ enum PNGCompression {
         }
 
         // ImageIO can attach color descriptors and generated EXIF to standard sRGB conversions.
-        let generatedSRGB = generatedForConversion && image.colorSpace?.name == CGColorSpace.sRGB
+        let generatedSRGB = conversionSourceSize != nil && image.colorSpace?.name == CGColorSpace.sRGB
         guard allowsColorReduction(original, opaqueRGBOnly: preset == .quality, generatedSRGB: generatedSRGB)
         else { return (best, .lossless) }
         func optimizeTrueColor() throws -> (Data, PNGMethod) {
@@ -78,16 +78,28 @@ enum PNGCompression {
             return generatedSRGB ? try optimizeTrueColor() : (best, .lossless)
         }
 
-        let optimizedPalette = directory.appendingPathComponent("optimized-palette.png")
-        var candidate = paletteBytes
         var paletteArguments = arguments
         if usesPhotographicFallback, preset == .balanced {
             // Recover some of the size cost of smoother dithering.
             paletteArguments[1] = "3"
         }
-        if try run(optimizer, paletteArguments + [optimizedPalette.path, "--", palette.path]) == 0,
-           let bytes = try? Data(contentsOf: optimizedPalette), bytes.count < candidate.count {
-            candidate = bytes
+        func optimizePalette(_ url: URL, bytes: Data) throws -> Data {
+            let optimized = directory.appendingPathComponent("optimized-" + url.lastPathComponent)
+            if try run(optimizer, paletteArguments + [optimized.path, "--", url.path]) == 0,
+               let result = try? Data(contentsOf: optimized), result.count < bytes.count {
+                return result
+            }
+            return bytes
+        }
+        var candidate = try optimizePalette(palette, bytes: paletteBytes)
+        if preset == .compact, let conversionSourceSize, candidate.count >= conversionSourceSize {
+            // Try fewer colors without lowering the first pass's minimum quality.
+            let smaller = directory.appendingPathComponent("smaller-palette.png")
+            let options = ["--speed", "1", "--quality", "68-75", "--nofs", "--output", smaller.path, "--", input.path]
+            if try run(quantizer, options) == 0, let bytes = try? Data(contentsOf: smaller) {
+                let optimized = try optimizePalette(smaller, bytes: bytes)
+                if optimized.count < candidate.count { candidate = optimized }
+            }
         }
         // Keep exact pixels when quantization would offer little additional savings.
         if candidate.count < best.count - max(1, best.count / 20) { return (candidate, .palette) }

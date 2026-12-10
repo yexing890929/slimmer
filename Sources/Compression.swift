@@ -26,6 +26,14 @@ enum Preset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var webPAndAVIFQualities: [Double] {
+        switch self {
+        case .quality: [quality, 0.88]
+        case .balanced: [quality, 0.76, 0.70]
+        case .compact: [quality, 0.59, 0.50, 0.42]
+        }
+    }
+
     var heicSettings: (qualities: [Double], savingPercent: Int, savingBytes: Int, imagePSNR: Double, tilePSNR: Double) {
         switch self {
         case .quality: ([quality, 0.90, 0.87, 0.82, 0.74, 0.70], 2, 4_096, 46, 40)
@@ -229,7 +237,7 @@ enum Compression {
             encoded = bytes
         } else if let target, converted || target == .avif {
             (encoded, pngMethod) = try convert(source, image: image, orientation: orientation,
-                                               target: target, preset: preset, tools: tools)
+                                               target: target, preset: preset, originalSize: bytes.count, tools: tools)
         } else if isGIF {
             encoded = try gif(bytes, encoder: tools.url(forAuxiliaryExecutable: "gifsicle"), preset: preset)
         } else if identifier == UTType.webP.identifier {
@@ -274,7 +282,8 @@ enum Compression {
     }
 
     private static func convert(_ source: CGImageSource, image: CGImage, orientation: Int,
-                                target: ImageFormat, preset: Preset, tools: Bundle) throws -> (Data, PNGMethod?) {
+                                target: ImageFormat, preset: Preset, originalSize: Int,
+                                tools: Bundle) throws -> (Data, PNGMethod?) {
         let oriented: CGImage
         if orientation == 1 {
             oriented = image
@@ -289,19 +298,20 @@ enum Compression {
 
         let encoded: Data
         if target == .webp {
-            encoded = try webP(oriented, preset: preset)
+            encoded = try webP(oriented, originalSize: originalSize, preset: preset, converting: true)
+        } else if target == .jpeg {
+            guard let result = try encodeJPEG(oriented, orientation: 1, preset: preset,
+                                              targetSize: originalSize - 1, flattenOnWhite: true) else {
+                throw FileIssue("无法编码为 JPEG")
+            }
+            encoded = result
+        } else if target == .avif {
+            encoded = try encodeAVIF(oriented, preset: preset, originalSize: originalSize)
         } else {
             let data = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(data, target.identifier as CFString, 1, nil)
             else { throw FileIssue("当前系统不支持 \(target.rawValue) 编码") }
-            var options: [CFString: Any] = [:]
-            if target == .jpeg || target == .avif {
-                options[kCGImageDestinationLossyCompressionQuality] = preset.quality
-            }
-            if target == .jpeg {
-                options[kCGImageDestinationBackgroundColor] = NSColor.white.cgColor
-            }
-            CGImageDestinationAddImage(destination, oriented, options as CFDictionary)
+            CGImageDestinationAddImage(destination, oriented, nil)
             guard CGImageDestinationFinalize(destination) else { throw FileIssue("无法编码为 \(target.rawValue)") }
             encoded = data as Data
         }
@@ -316,10 +326,29 @@ enum Compression {
         }
         if target == .png {
             let result = try PNGCompression.optimize(encoded, image: oriented, properties: properties, preset: preset,
-                                                     tools: tools, generatedForConversion: true)
+                                                     tools: tools, conversionSourceSize: originalSize)
             return (result.bytes, result.method)
         }
         return (encoded, nil)
+    }
+
+    private static func encodeAVIF(_ image: CGImage, preset: Preset, originalSize: Int) throws -> Data {
+        var best: Data?
+        for quality in preset.webPAndAVIFQualities {
+            try Task.checkCancellation()
+            let data = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(data, ImageFormat.avif.identifier as CFString,
+                                                                     1, nil) else {
+                throw FileIssue("当前系统不支持 AVIF 编码")
+            }
+            let options = [kCGImageDestinationLossyCompressionQuality: quality]
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { continue }
+            if data.length < (best?.count ?? Int.max) { best = data as Data }
+            if data.length < originalSize { break }
+        }
+        guard let best else { throw FileIssue("无法编码为 AVIF") }
+        return best
     }
 
     private static func heic(_ source: CGImageSource, original: Data, properties: [CFString: Any],
@@ -481,24 +510,31 @@ enum Compression {
         let target = original.count - max(1, original.count * saving / 100)
         if best.count <= target { return best }
 
-        let context = try rgbaContext(image)
+        return try encodeJPEG(image, orientation: orientation, preset: preset, targetSize: target,
+                              startingWith: best) ?? best
+    }
+
+    private static func encodeJPEG(_ image: CGImage, orientation: Int, preset: Preset, targetSize: Int,
+                                   startingWith initial: Data? = nil, flattenOnWhite: Bool = false) throws -> Data? {
+        let context = try rgbaContext(image, flattenOnWhite: flattenOnWhite)
         defer { withExtendedLifetime(context) {} }
         let rgba = context.data!.assumingMemoryBound(to: UInt8.self)
+        var best = initial
         for quality in preset.jpegQualities {
             try Task.checkCancellation()
-            result = nil
+            var result: UnsafeMutablePointer<UInt8>?
             let count = SlimmerEncodeJPEG(rgba, Int32(image.width), Int32(image.height), Int32(quality),
                                           Int32(clamping: orientation), &result)
             if count > 0, let result {
-                if count < best.count { best = Data(bytes: result, count: count) }
+                if count < (best?.count ?? Int.max) { best = Data(bytes: result, count: count) }
                 free(result)
-                if best.count <= target { break }
+                if let best, best.count <= targetSize { break }
             }
         }
         return best
     }
 
-    private static func rgbaContext(_ image: CGImage) throws -> CGContext {
+    private static func rgbaContext(_ image: CGImage, flattenOnWhite: Bool = false) throws -> CGContext {
         let width = image.width
         let height = image.height
         guard let profile = CGColorSpace(name: CGColorSpace.sRGB),
@@ -509,12 +545,19 @@ enum Compression {
               context.data != nil else {
             throw FileIssue("无法分配图像内存")
         }
-        context.setBlendMode(.copy)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        if flattenOnWhite {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(bounds)
+        } else {
+            context.setBlendMode(.copy)
+        }
+        context.draw(image, in: bounds)
         return context
     }
 
-    private static func webP(_ image: CGImage, originalSize: Int? = nil, preset: Preset) throws -> Data {
+    private static func webP(_ image: CGImage, originalSize: Int, preset: Preset,
+                             converting: Bool = false) throws -> Data {
         let width = image.width
         let height = image.height
         guard width <= 16_383, height <= 16_383 else {
@@ -535,32 +578,28 @@ enum Compression {
         let w = Int32(width)
         let h = Int32(height)
         let stride = w * 4
+        var best: Data?
         if preset == .quality, width * height <= 4_000_000 {
             var result: UnsafeMutablePointer<UInt8>?
             let count = WebPEncodeLosslessRGBA(rgba, w, h, stride, &result)
             if let result {
                 defer { WebPFree(result) }
-                if count > 0, originalSize.map({ count <= $0 - max(1, $0 / 20) }) ?? true {
+                let minSaving = converting ? 1 : max(1, originalSize / 20)
+                if count > 0, count <= originalSize - minSaving {
                     return Data(bytes: result, count: count)
                 }
+                if count > 0, converting { best = Data(bytes: result, count: count) }
             }
         }
 
-        let qualities: [Double]
-        switch preset {
-        case .quality: qualities = [preset.quality, 0.88]
-        case .balanced: qualities = [preset.quality, 0.76, 0.70]
-        case .compact: qualities = [preset.quality, 0.59, 0.50, 0.42]
-        }
-        var best: Data?
-        for quality in qualities {
+        for quality in preset.webPAndAVIFQualities {
             try Task.checkCancellation()
             var result: UnsafeMutablePointer<UInt8>?
             let count = WebPEncodeRGBA(rgba, w, h, stride, Float(quality * 100), &result)
-            guard count > 0, let result else { throw FileIssue("WebP 编码失败") }
+            guard count > 0, let result else { break }
             if count < (best?.count ?? Int.max) { best = Data(bytes: result, count: count) }
             WebPFree(result)
-            if originalSize.map({ count < $0 }) ?? true { break }
+            if count < originalSize { break }
         }
         guard let best else { throw FileIssue("WebP 编码失败") }
         return best

@@ -166,6 +166,7 @@ struct WorkspaceFeedbackPresentation: View {
     let cancel: () -> Void
     let dismiss: (UUID) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var displayed: CompressionFeedback?
     @State private var visible = false
@@ -186,9 +187,9 @@ struct WorkspaceFeedbackPresentation: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: panelHeight)
-                .background(.white, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+                .background(Palette.raisedSurface, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
                 .compositingGroup()
-                .shadow(color: .black.opacity(0.08), radius: 12, y: -2)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 12, y: -2)
                 .contentShape(Rectangle())
                 .offset(y: !visible && !reduceMotion ? panelHeight + 24 : 0)
                 .opacity(!visible && reduceMotion ? 0 : 1)
@@ -306,7 +307,7 @@ private struct CompressionProgressTrack: View, Animatable {
         Canvas { context, size in
             let bounds = CGRect(origin: .zero, size: size)
             let fill = CGRect(x: 0, y: 0, width: size.width * fraction, height: size.height)
-            context.fill(Capsule().path(in: bounds), with: .color(Palette.canvas))
+            context.fill(Capsule().path(in: bounds), with: .color(Palette.progressTrack))
             if fill.width > 0 {
                 context.fill(Capsule().path(in: fill), with: .color(Palette.compressionSuccess))
             }
