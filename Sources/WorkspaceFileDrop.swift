@@ -24,12 +24,6 @@ enum FileDropRegion {
             return !region.isEmpty && shape.path(in: region).contains(point)
         }
     }
-
-    static func releasedMode(at point: CGPoint, in size: CGSize, hover: FileDropHover?,
-                             inset: CGFloat, now: Date) -> ImportMode? {
-        if let hover { return hover.mode(at: point, in: size, now: now) }
-        return mode(at: point, in: size, leftShare: ImportModeSplit.leftShare(for: nil), inset: inset)
-    }
 }
 
 struct FileDropHover {
@@ -72,11 +66,31 @@ struct FileDropHover {
     }
 }
 
+struct FileDropSession {
+    var hover: FileDropHover?
+    var showsPreview = false
+
+    mutating func update(at point: CGPoint, in size: CGSize, now: Date, animate: Bool, inset: CGFloat) -> ImportMode? {
+        var updated = hover ?? FileDropHover(location: point, size: size, now: now, animate: animate, inset: inset)
+        updated.move(to: point, in: size, now: now, animate: animate)
+        hover = updated
+        showsPreview = true
+        return updated.activeMode
+    }
+
+    mutating func finish(at point: CGPoint, in size: CGSize, now: Date) -> ImportMode? {
+        let mode = hover?.mode(at: point, in: size, now: now)
+        self = FileDropSession()
+        return mode
+    }
+}
+
 struct WorkspaceFileDrop: DropDelegate {
-    @Binding var hover: FileDropHover?
+    @Binding var session: FileDropSession
     let size: CGSize
     let reduceMotion: Bool
     var inset: CGFloat = FileDropRegion.inset
+    var initialHover: FileDropHover? = nil
     let canDrop: () -> Bool
     let accept: (ImportMode, AsyncStream<(Int, URL)>) -> Void
 
@@ -85,7 +99,10 @@ struct WorkspaceFileDrop: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        _ = updateFeedback(at: info.location)
+        guard canDrop() else { return }
+        var entered = FileDropSession(hover: initialHover)
+        _ = entered.update(at: info.location, in: size, now: .now, animate: !reduceMotion, inset: inset)
+        session = entered
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
@@ -94,12 +111,11 @@ struct WorkspaceFileDrop: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
-        hover = nil
+        session.showsPreview = false
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let mode = FileDropRegion.releasedMode(at: info.location, in: size, hover: hover, inset: inset, now: .now)
-        hover = nil
+        let mode = session.finish(at: info.location, in: size, now: .now)
         guard canDrop(), let mode else { return false }
         guard let urls = droppedFileURLs(from: info) else { return false }
         accept(mode, urls)
@@ -108,14 +124,10 @@ struct WorkspaceFileDrop: DropDelegate {
 
     private func updateFeedback(at point: CGPoint) -> ImportMode? {
         guard canDrop() else {
-            hover = nil
+            session.showsPreview = false
             return nil
         }
-        let now = Date.now
-        var updated = hover ?? FileDropHover(location: point, size: size, now: now, animate: !reduceMotion, inset: inset)
-        updated.move(to: point, in: size, now: now, animate: !reduceMotion)
-        hover = updated
-        return updated.activeMode
+        return session.update(at: point, in: size, now: .now, animate: !reduceMotion, inset: inset)
     }
 }
 

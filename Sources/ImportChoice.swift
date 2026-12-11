@@ -222,7 +222,7 @@ private struct ImportModeCards: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hover: FileDropHover?
-    @State private var dragging = false
+    @State private var dropSession = FileDropSession()
     @State private var animating = false
 
     var body: some View {
@@ -237,7 +237,7 @@ private struct ImportModeCards: View {
             }
             .contentShape(Rectangle())
             .onContinuousHover { phase in
-                guard !dragging else { return }
+                guard !dropSession.showsPreview else { return }
                 switch phase {
                 case .active(let point):
                     if NSEvent.pressedMouseButtons == 0 { updateHover(at: point, in: geometry.size) }
@@ -246,16 +246,16 @@ private struct ImportModeCards: View {
                 }
             }
             .onDrop(of: [.fileURL], delegate: WorkspaceFileDrop(
-                hover: Binding(get: { hover }, set: { feedback in
-                    dragging = feedback != nil
-                    if let feedback { hover = feedback }
+                session: Binding(get: { dropSession }, set: { session in
+                    dropSession = session
+                    if session.showsPreview { hover = session.hover }
                     else { resetHover(in: geometry.size) }
-                }), size: geometry.size, reduceMotion: reduceMotion, inset: 0,
+                }), size: geometry.size, reduceMotion: reduceMotion, inset: 0, initialHover: hover,
                 canDrop: { workspace.canDropOnModeCard }, accept: workspace.receiveModeCardDrop
             ))
-            .task(id: dragging) {
-                guard dragging, await waitForUnreportedFileDragEnd(), dragging else { return }
-                dragging = false
+            .task(id: dropSession.showsPreview) {
+                guard dropSession.showsPreview, await waitForUnreportedFileDragEnd() else { return }
+                dropSession.showsPreview = false
                 resetHover(in: geometry.size)
             }
         }

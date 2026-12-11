@@ -225,6 +225,7 @@ final class Workspace: ObservableObject {
 
     func returnToImportMode() {
         guard importChoice?.canGoBack == true else { return }
+        pendingImportDrops.removeAll()
         importChoice = .mode
     }
 
@@ -260,19 +261,19 @@ final class Workspace: ObservableObject {
 
     func receiveDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
         guard !busy, !showsWorkspacePanel else { return }
-        startFileDrop(mode, urls)
+        startFileDrop(mode, urls, canGoBack: false)
     }
 
     func receiveModeCardDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
         guard canDropOnModeCard else { return }
-        startFileDrop(mode, urls)
+        startFileDrop(mode, urls, canGoBack: true)
     }
 
-    private func startFileDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>) {
+    private func startFileDrop(_ mode: ImportMode, _ urls: AsyncStream<(Int, URL)>, canGoBack: Bool) {
         pendingImportDrops.append(urls)
         switch mode {
         case .original: finishImportChoice(settings: nil)
-        case .conversion: importChoice = .format(canGoBack: false)
+        case .conversion: importChoice = .format(canGoBack: canGoBack)
         }
     }
 
@@ -473,26 +474,43 @@ final class Workspace: ObservableObject {
                 let known = recompressing || reprocessing != nil || importQuality != nil ? [] : fingerprints[preset.rawValue, default: []]
                 let startsFromOriginal = reprocessing != nil || importQuality != nil
                 let originalSource = startsFromOriginal ? (previous.applied ?? previous.output)?.original : nil
-                let output = try await inBackground {
+                let (output, matchesPrevious) = try await inBackground {
                     try autoreleasepool {
-                        try Compression.process(previous.input, preset: preset, cache: cache,
-                                                previous: startsFromOriginal ? nil : priorResult, knownResults: known,
-                                                convertingTo: target, originalSource: originalSource,
-                                                importQuality: importQuality)
+                        let output = try Compression.process(previous.input, preset: preset, cache: cache,
+                                                             previous: startsFromOriginal ? nil : priorResult, knownResults: known,
+                                                             convertingTo: target, originalSource: originalSource,
+                                                             importQuality: importQuality)
+                        guard let priorResult else { return (output, false) }
+                        if output.file == priorResult.file { return (output, true) }
+                        guard output.resultSize == priorResult.resultSize,
+                              output.convertedTo == priorResult.convertedTo,
+                              let before = try? Data(contentsOf: priorResult.file, options: .mappedIfSafe),
+                              let after = try? Data(contentsOf: output.file, options: .mappedIfSafe)
+                        else { return (output, false) }
+                        return (output, before == after)
                     }
                 }
                 candidate = output
                 try Task.checkCancellation()
                 let retryingOverwrite = mode == .overwrite && previous.writeIssue != nil
                     && output.compressed != nil && previous.applied?.file != output.file
-                if let priorResult, output.file == priorResult.file, !retryingOverwrite {
-                    if priorResult.convertedTo != nil {
-                        rows[index].stage = previous.stage
-                        summary.retainedConversions += 1
-                    } else {
-                        rows[index].stage = .unchanged
-                        summary.minimum += 1
+                if let priorResult, matchesPrevious, !retryingOverwrite {
+                    var retained = previous
+                    switch priorResult.sizeLimitResult {
+                    case .alreadyWithin: summary.alreadyWithinLimit += 1
+                    case .reached:
+                        summary.recordSuccess(inputSize: priorResult.resultSize, resultSize: priorResult.resultSize)
+                    case .missed: summary.missedLimit += 1
+                    case nil:
+                        if priorResult.convertedTo != nil {
+                            summary.retainedConversions += 1
+                        } else {
+                            retained.stage = .unchanged
+                            summary.minimum += 1
+                        }
                     }
+                    rows[index] = retained
+                    removeCache(for: [output], keeping: [priorResult, retained.applied])
                     continue
                 }
                 var applied = previous.applied
@@ -847,7 +865,7 @@ struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dropHover: FileDropHover?
+    @State private var dropSession = FileDropSession()
     @State private var homePointer: CGPoint?
     @State private var compared: Row?
 
@@ -872,12 +890,12 @@ struct WorkspaceView: View {
                     }
                     .tooltipLayer()
                 }
-                if let dropHover, !workspace.busy {
+                if dropSession.showsPreview, let dropHover = dropSession.hover, !workspace.busy {
                     FileDropFeedback(hover: dropHover, size: geometry.size, outputMode: workspace.outputMode)
                 }
             }
             .onDrop(of: [.fileURL], delegate: WorkspaceFileDrop(
-                hover: $dropHover, size: geometry.size, reduceMotion: reduceMotion,
+                session: $dropSession, size: geometry.size, reduceMotion: reduceMotion,
                 canDrop: { !workspace.busy && !workspace.showsWorkspacePanel }, accept: workspace.receiveDrop
             ))
             .overlay(alignment: .bottom) {
@@ -928,15 +946,15 @@ struct WorkspaceView: View {
             if NSApp.appearance?.name != native?.name { NSApp.appearance = native }
         }
         .onChange(of: workspace.busy) { _, busy in
-            if busy { dropHover = nil }
+            if busy { dropSession = FileDropSession() }
         }
         .onChange(of: workspace.showingResults) {
-            dropHover = nil
+            dropSession = FileDropSession()
             homePointer = nil
         }
-        .task(id: dropHover != nil) {
-            guard dropHover != nil, await waitForUnreportedFileDragEnd() else { return }
-            dropHover = nil
+        .task(id: dropSession.showsPreview) {
+            guard dropSession.showsPreview, await waitForUnreportedFileDragEnd() else { return }
+            dropSession.showsPreview = false
         }
         .sheet(item: $compared) { row in
             ComparisonView(row: row)
@@ -951,7 +969,7 @@ struct WorkspaceView: View {
 
     private func emptyState(size: CGSize) -> some View {
         VStack(spacing: 0) {
-            HomeFileCharacters(pointer: homePointer, isVisible: !workspace.showsWorkspacePanel && dropHover == nil)
+            HomeFileCharacters(pointer: homePointer, isVisible: !workspace.showsWorkspacePanel && !dropSession.showsPreview)
                 .padding(.bottom, 24)
             Text("拖入图片或文件夹，轻松瘦身不翻车")
                 .font(.custom("PingFangSC-Medium", size: 24))
