@@ -78,6 +78,7 @@ enum ImageFormat: String, Sendable {
 struct FileIssue: LocalizedError {
     static let unreadableImage = FileIssue("无法读取图片，文件可能已损坏")
     static let invalidImageDimensions = FileIssue("图片不完整，或超过 4000 万像素")
+    static let pngOptimizerUnavailable = FileIssue("应用内的 PNG 优化器不可用")
 
     let message: String
     let unsupportedFormat: Bool
@@ -95,6 +96,47 @@ struct Input: Identifiable, Sendable {
     var id: URL { url }
 }
 
+struct SizeLimit: Sendable {
+    let bytes: Int
+    let allowsResize: Bool
+}
+
+enum ImportQuality: Sendable {
+    case none, preset(Preset), limit(SizeLimit)
+
+    var sizeLimit: SizeLimit? {
+        if case .limit(let limit) = self { return limit }
+        return nil
+    }
+}
+
+struct ImportProcessing: Sendable {
+    let format: ImageFormat?
+    let quality: ImportQuality
+
+    var isValid: Bool {
+        guard format?.canEncode != false else { return false }
+        switch quality {
+        case .none: return format != nil
+        case .preset: return true
+        case .limit(let limit): return limit.bytes >= 1_024
+        }
+    }
+}
+
+enum SizeLimitResult: Sendable {
+    case alreadyWithin(limit: Int)
+    case reached(limit: Int, resizedTo: CGSize?)
+    case missed(limit: Int, resize: ResizeOutcome)
+
+    enum ResizeOutcome: Sendable { case disallowed, attempted, unavailable }
+
+    var missed: Bool {
+        if case .missed = self { return true }
+        return false
+    }
+}
+
 struct Output: Sendable {
     let original: URL
     let compressed: URL?
@@ -106,7 +148,10 @@ struct Output: Sendable {
     var convertedTo: ImageFormat? = nil
     var conversionPreset: Preset? = nil
     var sourceFormat: ImageFormat? = nil
+    var sizeLimitResult: SizeLimitResult? = nil
+    var flattenedTransparency = false
     var file: URL { compressed ?? original }
+    var overwriteFile: URL? { sizeLimitResult?.missed == true ? nil : compressed }
 
     func replacementURL(for input: Input) -> URL {
         guard let convertedTo,
@@ -174,7 +219,7 @@ enum Compression {
     static func process(_ input: Input, preset: Preset, cache: URL,
                         tools: Bundle = .main, previous: Output? = nil,
                         knownResults: Set<Data> = [], convertingTo target: ImageFormat? = nil,
-                        originalSource: URL? = nil) throws -> Output {
+                        originalSource: URL? = nil, importQuality: ImportQuality? = nil) throws -> Output {
         try Task.checkCancellation()
         if let issue = input.issue { throw FileIssue(issue) }
         let bytes: Data
@@ -193,24 +238,25 @@ enum Compression {
             throw expectedImage != nil && (expectedImage != .avif || target != nil)
                 ? FileIssue.unreadableImage : unsupportedImageFormat
         }
-        guard let sourceFormat = ImageFormat(identifier: identifier), sourceFormat != .avif || target != nil else {
+        guard let sourceFormat = ImageFormat(identifier: identifier), sourceFormat != .avif || target != nil || importQuality != nil else {
             if target != nil {
                 throw FileIssue("仅支持 JPEG、PNG、静态 WebP、AVIF、GIF 和 HEIC 图片转换", unsupportedFormat: true)
             }
             throw unsupportedImageFormat
         }
+        let changesFormat = target.map { $0.identifier != identifier } ?? false
         let isGIF = identifier == UTType.gif.identifier
         let isHEIC = identifier == UTType.heic.identifier
         let frameCount = CGImageSourceGetCount(source)
         guard frameCount > 0 else { throw FileIssue.unreadableImage }
-        if isHEIC && target == nil {
+        if isHEIC && !changesFormat {
             guard frameCount == 1 else {
                 throw FileIssue("HEIC 仅支持单张静态图片", unsupportedFormat: true)
             }
         }
         let animatedWebP = identifier == UTType.webP.identifier && bytes.count >= 30 &&
             bytes[12..<16].elementsEqual("VP8X".utf8) && (bytes[20] & 0x02) != 0
-        if target != nil, animatedWebP || frameCount > 1 {
+        if (importQuality == nil ? target != nil : changesFormat), animatedWebP || frameCount > 1 {
             throw FileIssue("暂不支持动图转换", unsupportedFormat: true)
         }
         guard !animatedWebP, isGIF || frameCount == 1 else {
@@ -228,29 +274,89 @@ enum Compression {
             throw FileIssue.unreadableImage
         }
         let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
-        let converted = target.map { $0 != sourceFormat } ?? false
-        let alreadyCompressed = !converted && previous == nil && !knownResults.isEmpty &&
-            knownResults.contains(Data(SHA256.hash(data: bytes)))
-        let encoded: Data
+        let converted = changesFormat
+        let alreadyCompressed = importQuality?.sizeLimit == nil && !converted && previous == nil &&
+            !knownResults.isEmpty && knownResults.contains(Data(SHA256.hash(data: bytes)))
+        func optimizeOriginal() throws -> (Data, PNGMethod?) {
+            if isGIF { return (try gif(bytes, encoder: tools.url(forAuxiliaryExecutable: "gifsicle"), preset: preset), nil) }
+            switch sourceFormat {
+            case .webp:
+                // Re-encoding would discard a nonstandard display orientation.
+                return (orientation == 1 ? try webP(image, originalSize: bytes.count, preset: preset) : bytes, nil)
+            case .jpeg: return (try jpeg(image, original: bytes, orientation: orientation, preset: preset), nil)
+            case .heic: return (try heic(source, original: bytes, properties: properties, preset: preset), nil)
+            case .avif:
+                return try convert(source, image: image, orientation: orientation, target: .avif,
+                                   preset: preset, originalSize: bytes.count, tools: tools)
+            case .png:
+                let result = try PNGCompression.optimize(bytes, image: image, properties: properties, preset: preset, tools: tools)
+                return (result.bytes, result.method)
+            case .gif: return (bytes, nil)
+            }
+        }
+
+        var encoded = bytes
         var pngMethod: PNGMethod?
-        if alreadyCompressed {
-            encoded = bytes
-        } else if let target, converted || target == .avif {
-            (encoded, pngMethod) = try convert(source, image: image, orientation: orientation,
-                                               target: target, preset: preset, originalSize: bytes.count, tools: tools)
-        } else if isGIF {
-            encoded = try gif(bytes, encoder: tools.url(forAuxiliaryExecutable: "gifsicle"), preset: preset)
-        } else if identifier == UTType.webP.identifier {
-            // Keep the original bytes when re-encoding would discard display orientation.
-            encoded = orientation == 1 ? try webP(image, originalSize: bytes.count, preset: preset) : bytes
-        } else if identifier == UTType.jpeg.identifier {
-            encoded = try jpeg(image, original: bytes, orientation: orientation, preset: preset)
-        } else if isHEIC {
-            encoded = try heic(source, original: bytes, properties: properties, preset: preset)
-        } else {
-            let result = try PNGCompression.optimize(bytes, image: image, properties: properties, preset: preset, tools: tools)
-            encoded = result.bytes
-            pngMethod = result.method
+        var sizeResult: SizeLimitResult?
+        if let limit = importQuality?.sizeLimit {
+            if !converted && bytes.count <= limit.bytes {
+                sizeResult = .alreadyWithin(limit: limit.bytes)
+            } else {
+                let (candidate, result) = try fitSizeLimit(limit, bytes: bytes, source: source, image: image,
+                                                         orientation: orientation, sourceFormat: sourceFormat,
+                                                         target: target ?? sourceFormat, preset: preset,
+                                                         tools: tools, optimizeOriginal: optimizeOriginal)
+                (encoded, pngMethod) = candidate
+                sizeResult = result
+            }
+        } else if case .none? = importQuality {
+            if let target, converted {
+                (encoded, pngMethod) = try convert(source, image: image, orientation: orientation, target: target,
+                                                   preset: nil, originalSize: Int.max, tools: tools)
+            }
+        } else if !alreadyCompressed, let target, converted || target == .avif {
+            if importQuality != nil && converted {
+                let compressed = try optimizeOriginal().0
+                let usesCompressed = compressed.count < bytes.count
+                if usesCompressed {
+                    guard let intermediate = CGImageSourceCreateWithData(compressed as CFData, nil),
+                          let intermediateImage = CGImageSourceCreateImageAtIndex(intermediate, 0, nil) else {
+                        throw FileIssue.unreadableImage
+                    }
+                    let intermediateOrientation = (CGImageSourceCopyPropertiesAtIndex(intermediate, 0, nil)
+                        as? [CFString: Any])?[kCGImagePropertyOrientation] as? Int ?? 1
+                    (encoded, pngMethod) = try convert(intermediate, image: intermediateImage,
+                                                       orientation: intermediateOrientation, target: target,
+                                                       preset: preset, originalSize: Int.max, tools: tools)
+                } else {
+                    (encoded, pngMethod) = try convert(source, image: image, orientation: orientation, target: target,
+                                                       preset: preset, originalSize: bytes.count, tools: tools)
+                }
+
+                let compressedSize = usesCompressed ? compressed.count : bytes.count
+                if encoded.count > compressedSize {
+                    // Try the selected quality in the target format and retain the smallest valid candidate.
+                    let retry = try? autoreleasepool {
+                        guard let convertedSource = CGImageSourceCreateWithData(encoded as CFData, nil),
+                              let convertedImage = CGImageSourceCreateImageAtIndex(convertedSource, 0, nil) else {
+                            throw FileIssue.unreadableImage
+                        }
+                        return try convert(convertedSource, image: convertedImage, orientation: 1, target: target,
+                                           preset: preset, originalSize: 1, tools: tools)
+                    }
+                    try Task.checkCancellation()
+                    if let retry, retry.0.count < encoded.count { (encoded, pngMethod) = retry }
+                    let direct = try? convert(source, image: image, orientation: orientation, target: target,
+                                              preset: preset, originalSize: 1, tools: tools)
+                    try Task.checkCancellation()
+                    if let direct, direct.0.count <= encoded.count { (encoded, pngMethod) = direct }
+                }
+            } else {
+                (encoded, pngMethod) = try convert(source, image: image, orientation: orientation,
+                                                   target: target, preset: preset, originalSize: bytes.count, tools: tools)
+            }
+        } else if !alreadyCompressed {
+            (encoded, pngMethod) = try optimizeOriginal()
         }
         try Task.checkCancellation()
         let writesResult = converted || encoded.count < bytes.count
@@ -273,45 +379,123 @@ enum Compression {
                           originalSize: previous?.originalSize ?? bytes.count,
                           resultSize: writesResult ? encoded.count : bytes.count,
                           pngMethod: pngMethod, alreadyCompressed: alreadyCompressed,
-                          convertedFrom: converted ? sourceFormat : nil, convertedTo: converted ? target : nil,
-                          conversionPreset: converted ? preset : nil, sourceFormat: sourceFormat)
+                          convertedFrom: converted && writesResult ? sourceFormat : nil, convertedTo: converted && writesResult ? target : nil,
+                          conversionPreset: converted && writesResult ? preset : nil, sourceFormat: sourceFormat,
+                          sizeLimitResult: sizeResult,
+                          flattenedTransparency: converted && writesResult && target == .jpeg
+                              && properties[kCGImagePropertyHasAlpha] as? Bool == true)
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
     }
 
-    private static func convert(_ source: CGImageSource, image: CGImage, orientation: Int,
-                                target: ImageFormat, preset: Preset, originalSize: Int,
-                                tools: Bundle) throws -> (Data, PNGMethod?) {
-        let oriented: CGImage
-        if orientation == 1 {
-            oriented = image
-        } else {
-            guard let transformed = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: max(image.width, image.height)
-            ] as CFDictionary) else { throw FileIssue("无法读取图片方向") }
-            oriented = transformed
+    private static func fitSizeLimit(_ limit: SizeLimit, bytes: Data, source: CGImageSource, image: CGImage,
+                                     orientation: Int, sourceFormat: ImageFormat, target: ImageFormat, preset: Preset,
+                                     tools: Bundle, optimizeOriginal: () throws -> (Data, PNGMethod?))
+    throws -> ((Data, PNGMethod?), SizeLimitResult) {
+        let changesFormat = target != sourceFormat
+        let threshold = limit.bytes < Int.max ? limit.bytes + 1 : limit.bytes
+        let canResize = switch target {
+        case .gif: CGImageSourceGetCount(source) == 1
+        case .heic: !heicAuxiliaryTypes.contains { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }
+        default: true
+        }
+        let oriented = try orientedImage(source, image: image, orientation: orientation)
+        let exceedsWebPDimensions = target == .webp && max(oriented.width, oriented.height) > 16_383
+        var best: (Data, PNGMethod?)? = changesFormat ? nil : (bytes, nil)
+        if !changesFormat && [.gif, .heic, .png].contains(sourceFormat) {
+            let candidate = try optimizeOriginal()
+            if candidate.0.count < bytes.count { best = candidate }
+        } else if !exceedsWebPDimensions || !limit.allowsResize {
+            let candidate = try encodeConversion(oriented, target: target, preset: preset, originalSize: threshold, tools: tools)
+            if candidate.0.count < (best?.0.count ?? Int.max) { best = candidate }
         }
 
+        var resizedTo: CGSize?
+        if (best?.0.count ?? Int.max) > limit.bytes, limit.allowsResize && canResize {
+            var factor = exceedsWebPDimensions ? 16_383.0 / Double(max(oriented.width, oriented.height)) : 0.80
+            var previousSize = CGSize(width: oriented.width, height: oriented.height)
+            // Search smaller pixel sizes only when the full-size candidates cannot meet the limit.
+            while (best?.0.count ?? Int.max) > limit.bytes {
+                try Task.checkCancellation()
+                let size = CGSize(width: max(1, Int(Double(oriented.width) * factor)),
+                                  height: max(1, Int(Double(oriented.height) * factor)))
+                factor *= 0.75
+                if size == previousSize {
+                    if size.width == 1 && size.height == 1 { break }
+                    continue
+                }
+                previousSize = size
+                let scaled = try resizedImage(oriented, width: Int(size.width), height: Int(size.height))
+                let candidate = try encodeConversion(scaled, target: target, preset: preset, originalSize: threshold, tools: tools)
+                if candidate.0.count < (best?.0.count ?? Int.max) {
+                    best = candidate
+                    resizedTo = size
+                }
+            }
+        }
+        guard let best else { throw FileIssue("无法编码为 \(target.rawValue)") }
+        if best.0.count <= limit.bytes {
+            return (best, .reached(limit: limit.bytes, resizedTo: resizedTo))
+        }
+        let resize: SizeLimitResult.ResizeOutcome = !limit.allowsResize ? .disallowed : canResize ? .attempted : .unavailable
+        return (best, .missed(limit: limit.bytes, resize: resize))
+    }
+
+    private static func orientedImage(_ source: CGImageSource, image: CGImage, orientation: Int) throws -> CGImage {
+        if orientation == 1 { return image }
+        guard let transformed = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(image.width, image.height)
+        ] as CFDictionary) else { throw FileIssue("无法读取图片方向") }
+        return transformed
+    }
+
+    private static func resizedImage(_ image: CGImage, width: Int, height: Int) throws -> CGImage {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw FileIssue("无法分配图像内存")
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let scaled = context.makeImage() else { throw FileIssue("无法缩小图片尺寸") }
+        return scaled
+    }
+
+    private static func convert(_ source: CGImageSource, image: CGImage, orientation: Int,
+                                target: ImageFormat, preset: Preset?, originalSize: Int,
+                                tools: Bundle) throws -> (Data, PNGMethod?) {
+        try encodeConversion(orientedImage(source, image: image, orientation: orientation),
+                             target: target, preset: preset, originalSize: originalSize, tools: tools)
+    }
+
+    private static func encodeConversion(_ oriented: CGImage, target: ImageFormat, preset: Preset?,
+                                         originalSize: Int, tools: Bundle) throws -> (Data, PNGMethod?) {
         let encoded: Data
         if target == .webp {
-            encoded = try webP(oriented, originalSize: originalSize, preset: preset, converting: true)
+            encoded = try webP(oriented, originalSize: originalSize, preset: preset ?? .quality, converting: true, defaultEncoding: preset == nil)
         } else if target == .jpeg {
-            guard let result = try encodeJPEG(oriented, orientation: 1, preset: preset,
+            guard let result = try encodeJPEG(oriented, orientation: 1, preset: preset ?? .quality,
                                               targetSize: originalSize - 1, flattenOnWhite: true) else {
                 throw FileIssue("无法编码为 JPEG")
             }
             encoded = result
         } else if target == .avif {
-            encoded = try encodeAVIF(oriented, preset: preset, originalSize: originalSize)
+            encoded = try encodeAVIF(oriented, preset: preset ?? .quality, originalSize: originalSize)
         } else {
             let data = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(data, target.identifier as CFString, 1, nil)
             else { throw FileIssue("当前系统不支持 \(target.rawValue) 编码") }
-            CGImageDestinationAddImage(destination, oriented, nil)
+            let options = if target == .heic, let preset {
+                [kCGImageDestinationLossyCompressionQuality: preset.quality] as CFDictionary?
+            } else {
+                nil as CFDictionary?
+            }
+            CGImageDestinationAddImage(destination, oriented, options)
             guard CGImageDestinationFinalize(destination) else { throw FileIssue("无法编码为 \(target.rawValue)") }
             encoded = data as Data
         }
@@ -324,7 +508,7 @@ enum Compression {
               properties[kCGImagePropertyPixelHeight] as? Int == oriented.height else {
             throw FileIssue("无法验证转换后的 \(target.rawValue) 图片")
         }
-        if target == .png {
+        if target == .png, let preset {
             let result = try PNGCompression.optimize(encoded, image: oriented, properties: properties, preset: preset,
                                                      tools: tools, conversionSourceSize: originalSize)
             return (result.bytes, result.method)
@@ -351,24 +535,30 @@ enum Compression {
         return best
     }
 
+    private static let heicPortraitTypes = [
+        kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity,
+        kCGImageAuxiliaryDataTypePortraitEffectsMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
+        kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte
+    ]
+    private static var heicGainMapTypes: [CFString] {
+        var types = [kCGImageAuxiliaryDataTypeHDRGainMap]
+        if #available(macOS 15, *) { types.append(kCGImageAuxiliaryDataTypeISOGainMap) }
+        return types
+    }
+
+    private static var heicAuxiliaryTypes: [CFString] { heicPortraitTypes + heicGainMapTypes }
+
     private static func heic(_ source: CGImageSource, original: Data, properties: [CFString: Any],
                              preset: Preset) throws -> Data {
         // Re-encoding the primary image alone can lose portrait and depth data.
-        let portraitTypes = [
-            kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity,
-            kCGImageAuxiliaryDataTypePortraitEffectsMatte,
-            kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
-            kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
-            kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte,
-            kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
-            kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte
-        ]
-        guard !portraitTypes.contains(where: { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }) else {
+        guard !heicPortraitTypes.contains(where: { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }) else {
             return original
         }
-        var gainMapTypes = [kCGImageAuxiliaryDataTypeHDRGainMap]
-        if #available(macOS 15, *) { gainMapTypes.append(kCGImageAuxiliaryDataTypeISOGainMap) }
-        let gainMaps = gainMapTypes.filter { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }
+        let gainMaps = heicGainMapTypes.filter { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }
 
         let keys = [kCGImagePropertyPixelWidth, kCGImagePropertyPixelHeight, kCGImagePropertyDepth,
                     kCGImagePropertyOrientation, kCGImagePropertyHasAlpha]
@@ -557,7 +747,7 @@ enum Compression {
     }
 
     private static func webP(_ image: CGImage, originalSize: Int, preset: Preset,
-                             converting: Bool = false) throws -> Data {
+                             converting: Bool = false, defaultEncoding: Bool = false) throws -> Data {
         let width = image.width
         let height = image.height
         guard width <= 16_383, height <= 16_383 else {
@@ -579,7 +769,7 @@ enum Compression {
         let h = Int32(height)
         let stride = w * 4
         var best: Data?
-        if preset == .quality, width * height <= 4_000_000 {
+        if !defaultEncoding, preset == .quality, width * height <= 4_000_000 {
             var result: UnsafeMutablePointer<UInt8>?
             let count = WebPEncodeLosslessRGBA(rgba, w, h, stride, &result)
             if let result {
@@ -647,7 +837,7 @@ enum Compression {
 
     // Only replace the source whose bytes were used to produce this result.
     static func overwrite(_ input: Input, output: Output, replacing previous: Output? = nil) throws -> Bool {
-        guard let compressed = output.compressed else { return false }
+        guard let compressed = output.overwriteFile else { return false }
         return try replaceSource(at: previous?.replacementURL(for: input) ?? input.url,
                                  expected: previous?.file ?? output.original, with: compressed,
                                  at: output.replacementURL(for: input))

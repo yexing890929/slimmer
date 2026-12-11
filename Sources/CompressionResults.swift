@@ -74,17 +74,7 @@ struct CompressionResults: View {
             Color.clear.contentShape(Rectangle()).onTapGesture(perform: workspace.clearSelection)
         }
         .overlay(alignment: .bottom) {
-            VStack(spacing: 8) {
-                if !workspace.notice.isEmpty {
-                    Text(workspace.notice)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Palette.secondary)
-                        .padding(.horizontal, 12).padding(.vertical, 5)
-                        .background(Palette.raisedSurface, in: Capsule())
-                }
-                toolbar
-            }
-            .padding(windowInset)
+            toolbar.padding(windowInset)
         }
         .onExitCommand {
             guard !workspace.showsWorkspacePanel else { return }
@@ -307,6 +297,8 @@ private struct ResultEditButton: View {
     let action: () -> Void
     var tooltip: String? = nil
     var size: CGFloat = 36
+    // Leave the button's hit area intact while laying out row actions by their visible artwork.
+    var horizontalOutset: CGFloat = 0
 
     var body: some View {
         Button(action: action) {
@@ -318,6 +310,7 @@ private struct ResultEditButton: View {
         .accessibilityLabel(label)
         .accessibilityHint(tooltip ?? "")
         .hoverTooltip(tooltip ?? label)
+        .padding(.horizontal, -horizontalOutset)
     }
 
 }
@@ -335,6 +328,10 @@ private struct CompressionResultRow: View {
     @State private var hovering = false
     @State private var showCompletion = false
     @State private var settledSizeAt: Date?
+    private let resultGroupSpacing: CGFloat = 20
+    // Insets from the 32 pt button edge to the visible strokes of the 16 pt assets.
+    private let compareOutset: CGFloat = 9.4
+    private let revealOutset: CGFloat = 9
     private let sizeTransitionDuration: TimeInterval = 0.48
     private var canCompare: Bool { canInspect && row.canCompare }
     private var unsupportedFormatDetail: String? {
@@ -346,16 +343,37 @@ private struct CompressionResultRow: View {
         if let detail = unsupportedFormatDetail { return detail }
         if let issue = row.writeIssue { return issue.reason }
         if case let .failed(message) = row.stage { return message }
-        guard row.output?.convertedTo != nil, let savingsRatio, savingsRatio < 0 else { return nil }
-        return "转换后的文件大小取决于目标格式、图片内容和压缩设置。"
+        if let output = row.output, let result = output.sizeLimitResult {
+            switch result {
+            case .alreadyWithin(let limit):
+                return "原文件已符合 \(resultSize(limit)) 的大小上限，已保留原文件。"
+            case .reached(let limit, let resizedTo):
+                let dimensions = resizedTo.map { "像素尺寸已缩小至 \(Int($0.width)) × \(Int($0.height))。" } ?? "已保留原像素尺寸。"
+                let growth = (savingsRatio ?? 0) < 0 ? "转换后的文件比原文件大。" : ""
+                let hint = "已符合 \(resultSize(limit)) 的大小上限，\(dimensions)\(growth)"
+                return hint.hasSuffix("。") ? String(hint.dropLast()) : hint
+            case .missed(let limit, let resize):
+                let suggestion = switch resize {
+                case .disallowed: "可允许缩小尺寸、调高上限或尝试其他格式。"
+                case .attempted: "已尝试缩小尺寸，可调高上限或尝试其他格式。"
+                case .unavailable: "这张图片无法缩小尺寸，可调高上限。"
+                }
+                let hint = "目标 ≤ \(resultSize(limit))，最小尝试结果为 \(resultSize(output.resultSize))，\(suggestion)"
+                return hint.hasSuffix("。") ? String(hint.dropLast()) : hint
+            }
+        }
+        if row.output?.convertedTo != nil, let savingsRatio, savingsRatio < 0 {
+            return "转换后的文件大小取决于目标格式、图片内容和压缩设置"
+        }
+        return nil
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: resultGroupSpacing) {
             selectionButton
             rowActions
         }
-        .padding(.trailing, 12)
+        .padding(.trailing, 12 + revealOutset)
         .background {
             let shape = RoundedRectangle(cornerRadius: 12)
             shape.fill(hovering && !selected ? Palette.resultsRowHover : Palette.surface)
@@ -405,27 +423,40 @@ private struct CompressionResultRow: View {
                         .truncationMode(.middle)
                     if let (from, to) = formatChange {
                         HStack(spacing: 2) {
-                            Text(from.rawValue)
-                            ImportArtwork.tagArrow.view(tint: Palette.compressionSuccess).rotationEffect(.degrees(90))
+                            Text(from.rawValue + " ")
+                            ImportArtwork.tagArrow.view(tint: Palette.secondary).rotationEffect(.degrees(90))
                                 .frame(width: 8, height: 16)
                             Text(to.rawValue)
                         }
                         .font(.system(size: 12))
-                        .foregroundStyle(Palette.compressionSuccess)
+                        .foregroundStyle(Palette.secondary)
                         .padding(.horizontal, 4)
                         .frame(height: 18)
-                        .background(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.10 : 0.20), in: .rect(cornerRadius: 4))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4)
+                                .strokeBorder(Palette.formatTagBorder, lineWidth: 0.5)
+                        }
                         .fixedSize()
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("\(from.rawValue) 转为 \(to.rawValue)")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                HStack(spacing: 8) {
-                    HStack(spacing: savingsRatio == nil ? 20 : 6) {
+                HStack(spacing: resultGroupSpacing) {
+                    let showsDelta = (savingsRatio ?? 0) != 0 || row.output?.sizeLimitResult?.missed == true
+                    HStack(spacing: 6) {
                         sizeReadout
                             .font(.system(size: 14, weight: .regular))
                             .monospacedDigit()
+                        if let savingsRatio, savingsRatio != 0 {
+                            sizeChange(savingsRatio)
+                        } else if row.output?.sizeLimitResult?.missed == true {
+                            Text("0%").font(.system(size: 14)).foregroundStyle(Palette.secondary)
+                        }
+                    }
+                    // Account for the trailing side bearing of the size readout when it ends the group.
+                    .padding(.trailing, showsDelta ? 0 : -1.5)
+                    if showsTextStatus {
                         status
                     }
                     if row.exportFailed {
@@ -454,11 +485,12 @@ private struct CompressionResultRow: View {
     private var rowActions: some View {
         let target = row.revealTarget(in: outputMode)
         let revealHint = target?.title ?? (row.hasSettled && row.output != nil ? "导出后可定位" : "暂无可定位的文件")
-        return HStack(spacing: 4) {
+        return HStack(spacing: resultGroupSpacing) {
             ResultEditButton(icon: .compare, label: "对比", enabled: canCompare, action: compare,
-                             tooltip: canCompare ? "对比原图和压缩结果" : "暂无可对比的结果", size: 32)
+                             tooltip: canCompare ? "对比原图和压缩结果" : "暂无可对比的结果",
+                             size: 32, horizontalOutset: compareOutset)
             ResultEditButton(icon: .reveal, label: "定位", enabled: canInspect && target != nil, action: reveal,
-                             tooltip: revealHint, size: 32)
+                             tooltip: revealHint, size: 32, horizontalOutset: revealOutset)
         }
     }
 
@@ -527,10 +559,15 @@ private struct CompressionResultRow: View {
                 }
             }
         case .ready: ResultIcon.success.view()
-        case .skipped, .unchanged, .cancelled: ResultIcon.remind.view()
+        case .skipped, .unchanged, .cancelled, .sizeLimitMissed: ResultIcon.remind.view()
         case .restored: ResultIcon.restored.view()
         case .failed, .unsupportedFormat: ResultIcon.failed.view()
         }
+    }
+
+    private var showsTextStatus: Bool {
+        row.output?.sizeLimitResult != nil || row.reprocessIssue != nil || row.writeIssue != nil
+            || savingsRatio == nil || savingsRatio == 0
     }
 
     @ViewBuilder
@@ -550,27 +587,30 @@ private struct CompressionResultRow: View {
             let unreadableImage = message == FileIssue.unreadableImage.message
             let conversionFailed = row.conversionTarget != nil && !unreadableImage
             let invalidDimensions = message == FileIssue.invalidImageDimensions.message
+            let pngOptimizerUnavailable = message == FileIssue.pngOptimizerUnavailable.message
+            let showsFailureColor = unreadableImage || conversionFailed || invalidDimensions || pngOptimizerUnavailable
             Text(conversionFailed ? "转换失败" : message)
                 .font(unreadableImage ? .custom("PingFangSC-Regular", size: 14) : .system(size: 14, weight: .regular))
-                .foregroundStyle(unreadableImage || conversionFailed || invalidDimensions ? Palette.failure : Palette.secondary)
+                .foregroundStyle(showsFailureColor ? Palette.failure : Palette.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 240, alignment: .trailing)
-        } else if let savingsRatio, savingsRatio != 0 {
-            let percentage = abs(savingsRatio).formatted(.percent.precision(.fractionLength(0)))
-            let color = savingsRatio > 0 ? Palette.compressionSuccess : Palette.failure
-            HStack(spacing: 0) {
-                Text(percentage)
-                    .font(.system(size: 14, weight: .regular))
-                (savingsRatio > 0 ? ResultIcon.down : .up).view(tint: color)
+        } else if let result = row.output?.sizeLimitResult {
+            let label = switch result {
+            case .alreadyWithin: "已符合上限"
+            case .reached: "已达标"
+            case .missed: "未达标"
             }
-            .foregroundStyle(color)
-            .accessibilityLabel(savingsRatio > 0 ? "节省 \(percentage)" : "体积增加 \(percentage)")
-        } else {
+            Text(label)
+                .font(.custom("PingFangSC-Regular", size: 14))
+                .foregroundStyle(result.missed ? Palette.failure : Palette.compressionSuccess)
+        } else if showsTextStatus {
             let label = if savingsRatio == 0 {
                 "体积无变化"
+            } else if row.stage == .unchanged, case .none? = row.importQuality {
+                "已是目标格式"
             } else if row.stage == .running && row.conversionTarget != nil {
-                "转换并压缩中"
+                "压缩并转换中"
             } else {
                 row.stage.label
             }
@@ -578,6 +618,19 @@ private struct CompressionResultRow: View {
                 .font(.custom("PingFangSC-Regular", size: 14))
                 .foregroundStyle(Palette.secondary)
         }
+    }
+
+    private func sizeChange(_ ratio: Double) -> some View {
+        let percentage = abs(ratio).formatted(.percent.precision(.fractionLength(0)))
+        let color = ratio > 0 ? Palette.compressionSuccess : Palette.failure
+        return HStack(spacing: 0) {
+            Text(percentage).font(.system(size: 14))
+            (ratio > 0 ? ResultIcon.down : .up).view(tint: color)
+                // Both arrow assets end at x ≈ 9.15 in their 12 pt viewbox.
+                .padding(.trailing, -2.85)
+        }
+        .foregroundStyle(color)
+        .accessibilityLabel(ratio > 0 ? "节省 \(percentage)" : "体积增加 \(percentage)")
     }
 
     private var displayName: String {
@@ -600,13 +653,13 @@ private struct CompressionResultRow: View {
     }
 
     private var savingsRatio: Double? {
-        guard row.stage == .ready, row.writeIssue == nil,
+        guard row.stage == .ready || row.stage == .sizeLimitMissed, row.writeIssue == nil,
               let output = row.output, output.originalSize > 0 else { return nil }
         return 1 - Double(output.resultSize) / Double(output.originalSize)
     }
 
     private var shownSize: Int? {
-        return row.output?.resultSize ?? row.sourceSize
+        row.output?.resultSize ?? row.sourceSize
     }
 
     private func resultSize(_ bytes: Int) -> String {

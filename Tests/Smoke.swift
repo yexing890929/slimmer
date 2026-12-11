@@ -299,6 +299,53 @@ enum Smoke {
         try require(countExported == 103, "all results and collision copies were exported")
         print("101 images exported. GIF timing and loop, orientation, alpha, collisions, unchanged bytes and error handling passed.")
         let photo = inputs.first { $0.url.pathExtension == "jpg" && $0.url != bad }!
+        let conversionOnly = try Compression.process(conversionInput, preset: .quality, cache: cache, tools: tools,
+                                                       convertingTo: .jpeg, importQuality: ImportQuality.none)
+        let qualityConversion = try Compression.process(conversionInput, preset: .balanced, cache: cache, tools: tools,
+                                                         convertingTo: .jpeg, importQuality: .preset(.balanced))
+        try require(qualityConversion.convertedTo == .jpeg && qualityConversion.resultSize < conversionOnly.resultSize,
+                    "custom preset compresses a JPEG conversion")
+        try require(conversionOnly.flattenedTransparency, "JPEG conversion reports flattened transparency")
+
+        let originalWithinLimit = try Compression.process(Input(url: tinyURL, folders: []), preset: .compact,
+                                                           cache: cache, tools: tools,
+                                                           importQuality: .limit(.init(bytes: 1_024, allowsResize: false)))
+        if case .alreadyWithin(limit: 1_024)? = originalWithinLimit.sizeLimitResult {
+            try require(originalWithinLimit.compressed == nil, "already-small source stays byte-for-byte unchanged")
+        } else {
+            throw FileIssue("already-small source did not meet the size limit")
+        }
+
+        let capped = try Compression.process(conversionInput, preset: .compact, cache: cache, tools: tools,
+                                             convertingTo: .jpeg, importQuality: .limit(.init(bytes: 1_024, allowsResize: false)))
+        if case .missed(limit: 1_024, resize: .disallowed)? = capped.sizeLimitResult {
+            try require(capped.resultSize > 1_024 && capped.resultSize < pngBytes.count,
+                        "unmet limit retains the smaller conversion candidate")
+            let exportedAttempt = try Compression.export(conversionInput, output: capped, to: export)
+            let attemptedBytes = try Data(contentsOf: exportedAttempt)
+            let attemptedFormat = CGImageSourceCreateWithData(attemptedBytes as CFData, nil).flatMap {
+                CGImageSourceGetType($0) as String?
+            }
+            try require(exportedAttempt.pathExtension == "jpg" && attemptedFormat == UTType.jpeg.identifier
+                        && attemptedBytes.count == capped.resultSize && attemptedBytes == (try Data(contentsOf: capped.file)),
+                        "export uses the retained candidate, its size and its format")
+            let didOverwrite = try Compression.overwrite(conversionInput, output: capped)
+            try require(!didOverwrite && (try Data(contentsOf: conversionInput.url)) == pngBytes,
+                        "an unmet size limit preserves the original")
+        } else {
+            throw FileIssue("fixed dimensions should miss a 1 KB cap on the PNG fixture")
+        }
+
+        let resized = try Compression.process(conversionInput, preset: .compact, cache: cache, tools: tools,
+                                               convertingTo: .jpeg, importQuality: .limit(.init(bytes: 1_024, allowsResize: true)))
+        if case .reached(limit: 1_024, resizedTo: .some(let size))? = resized.sizeLimitResult {
+            try require(resized.resultSize <= 1_024 && resized.convertedTo == .jpeg
+                        && size.width < CGFloat(width) && size.height < CGFloat(height),
+                        "opt-in resizing meets the exact byte cap in the requested format")
+        } else {
+            throw FileIssue("opt-in resizing did not meet the size limit")
+        }
+
         for target in ImageFormat.conversionTargets where target.canEncode {
             let input = target == .jpeg ? conversionInput : photo
             let compact = try Compression.process(input, preset: .compact, cache: cache, tools: tools, convertingTo: target)

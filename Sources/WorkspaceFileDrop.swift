@@ -4,31 +4,79 @@ import UniformTypeIdentifiers
 
 enum FileDropRegion {
     static let inset: CGFloat = 12
-    static let gap: CGFloat = 8
+    static let gap = ImportModeSplit.gap
     static let shape = RoundedRectangle(cornerRadius: 12)
 
-    static func bounds(for mode: ImportMode, in size: CGSize) -> CGRect {
-        let width = max(0, size.width - 2 * inset)
-        let availableHeight = max(0, size.height - 2 * inset - gap)
-        let originalHeight = availableHeight * 370 / 570
+    static func bounds(for mode: ImportMode, in size: CGSize, leftShare: CGFloat, inset: CGFloat = inset) -> CGRect {
+        let availableWidth = max(0, size.width - 2 * inset - gap)
+        let height = max(0, size.height - 2 * inset)
+        let leftWidth = availableWidth * leftShare
         switch mode {
-        case .original: return CGRect(x: inset, y: inset, width: width, height: originalHeight)
+        case .original: return CGRect(x: inset, y: inset, width: leftWidth, height: height)
         case .conversion:
-            return CGRect(x: inset, y: inset + originalHeight + gap, width: width, height: availableHeight - originalHeight)
+            return CGRect(x: inset + leftWidth + gap, y: inset, width: availableWidth - leftWidth, height: height)
         }
     }
 
-    static func mode(at point: CGPoint, in size: CGSize) -> ImportMode? {
+    static func mode(at point: CGPoint, in size: CGSize, leftShare: CGFloat, inset: CGFloat) -> ImportMode? {
         [.original, .conversion].first { mode in
-            let region = bounds(for: mode, in: size)
+            let region = bounds(for: mode, in: size, leftShare: leftShare, inset: inset)
             return !region.isEmpty && shape.path(in: region).contains(point)
         }
+    }
+
+    static func releasedMode(at point: CGPoint, in size: CGSize, hover: FileDropHover?,
+                             inset: CGFloat, now: Date) -> ImportMode? {
+        if let hover { return hover.mode(at: point, in: size, now: now) }
+        return mode(at: point, in: size, leftShare: ImportModeSplit.leftShare(for: nil), inset: inset)
+    }
+}
+
+struct FileDropHover {
+    private(set) var location: CGPoint
+    private(set) var activeMode: ImportMode?
+    private let inset: CGFloat
+    private var startShare: CGFloat = 0.5
+    private var transitionStart: Date?
+
+    init(location: CGPoint, size: CGSize, now: Date, animate: Bool, inset: CGFloat = FileDropRegion.inset) {
+        self.location = location
+        self.inset = inset
+        activeMode = FileDropRegion.mode(at: location, in: size, leftShare: startShare, inset: inset)
+        transitionStart = animate ? now : nil
+    }
+
+    var transitionEnd: Date? { transitionStart?.addingTimeInterval(ImportModeSplit.duration) }
+
+    func leftShare(at date: Date) -> CGFloat {
+        let targetShare = ImportModeSplit.leftShare(for: activeMode)
+        guard let transitionStart else { return targetShare }
+        let progress = max(0, min(1, date.timeIntervalSince(transitionStart) / ImportModeSplit.duration))
+        let eased = progress * progress * (3 - 2 * progress)
+        return startShare + (targetShare - startShare) * CGFloat(eased)
+    }
+
+    func mode(at point: CGPoint, in size: CGSize, now: Date) -> ImportMode? {
+        // Keep a stationary pointer from switching targets as the divider moves underneath it.
+        if point == location { return activeMode }
+        return FileDropRegion.mode(at: point, in: size, leftShare: leftShare(at: now), inset: inset)
+    }
+
+    mutating func move(to point: CGPoint, in size: CGSize, now: Date, animate: Bool) {
+        let mode = mode(at: point, in: size, now: now)
+        location = point
+        guard mode != activeMode else { return }
+        startShare = leftShare(at: now)
+        activeMode = mode
+        transitionStart = animate ? now : nil
     }
 }
 
 struct WorkspaceFileDrop: DropDelegate {
-    @Binding var location: CGPoint?
+    @Binding var hover: FileDropHover?
     let size: CGSize
+    let reduceMotion: Bool
+    var inset: CGFloat = FileDropRegion.inset
     let canDrop: () -> Bool
     let accept: (ImportMode, AsyncStream<(Int, URL)>) -> Void
 
@@ -37,30 +85,52 @@ struct WorkspaceFileDrop: DropDelegate {
     }
 
     func dropEntered(info: DropInfo) {
-        updateFeedback(at: info.location)
+        _ = updateFeedback(at: info.location)
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        let allowed = canDrop() && FileDropRegion.mode(at: info.location, in: size) != nil
-        updateFeedback(at: info.location)
+        let allowed = updateFeedback(at: info.location) != nil
         return DropProposal(operation: allowed ? .copy : .forbidden)
     }
 
     func dropExited(info: DropInfo) {
-        location = nil
+        hover = nil
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        location = nil
-        guard canDrop(), let mode = FileDropRegion.mode(at: info.location, in: size) else { return false }
+        let mode = FileDropRegion.releasedMode(at: info.location, in: size, hover: hover, inset: inset, now: .now)
+        hover = nil
+        guard canDrop(), let mode else { return false }
         guard let urls = droppedFileURLs(from: info) else { return false }
         accept(mode, urls)
         return true
     }
 
-    private func updateFeedback(at point: CGPoint) {
-        location = canDrop() && NSEvent.pressedMouseButtons != 0 ? point : nil
+    private func updateFeedback(at point: CGPoint) -> ImportMode? {
+        guard canDrop() else {
+            hover = nil
+            return nil
+        }
+        let now = Date.now
+        var updated = hover ?? FileDropHover(location: point, size: size, now: now, animate: !reduceMotion, inset: inset)
+        updated.move(to: point, in: size, now: now, animate: !reduceMotion)
+        hover = updated
+        return updated.activeMode
     }
+}
+
+@MainActor
+func waitForUnreportedFileDragEnd() async -> Bool {
+    while !Task.isCancelled {
+        if NSEvent.pressedMouseButtons == 0 {
+            // SwiftUI can deliver performDrop after the mouse button is already up.
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled, NSEvent.pressedMouseButtons == 0 { return true }
+        } else {
+            try? await Task.sleep(for: .milliseconds(33))
+        }
+    }
+    return false
 }
 
 struct ImportCardDrop: DropDelegate {
@@ -115,7 +185,7 @@ private func droppedFileURLs(from info: DropInfo) -> AsyncStream<(Int, URL)>? {
 
 struct FileDropFeedback: View {
     @Environment(\.colorScheme) private var colorScheme
-    let location: CGPoint
+    let hover: FileDropHover
     let size: CGSize
     let outputMode: OutputMode
 
@@ -124,18 +194,21 @@ struct FileDropFeedback: View {
         .flatMap(NSImage.init(contentsOf:))
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Palette.canvas
-            region(.original)
-            region(.conversion)
+        TimelineView(.animation) { context in
+            let leftShare = hover.leftShare(at: context.date)
+            ZStack(alignment: .topLeading) {
+                Palette.canvas
+                region(.original, leftShare: leftShare)
+                region(.conversion, leftShare: leftShare)
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func region(_ mode: ImportMode) -> some View {
-        let frame = FileDropRegion.bounds(for: mode, in: size)
-        let active = mode == FileDropRegion.mode(at: location, in: size)
+    private func region(_ mode: ImportMode, leftShare: CGFloat) -> some View {
+        let frame = FileDropRegion.bounds(for: mode, in: size, leftShare: leftShare)
+        let active = mode == hover.activeMode
         let shape = FileDropRegion.shape
         return ZStack {
             shape.fill(Palette.compressionSuccess.opacity(active ? 0.15 : 0.08))
@@ -146,17 +219,20 @@ struct FileDropFeedback: View {
                         .foregroundStyle(Palette.compressionSuccess)
                         .opacity(colorScheme == .dark ? 0.57 : 1)
                         .frame(width: 400, height: 400)
-                        .position(x: location.x - frame.minX, y: location.y - frame.minY + 14)
+                        .position(x: hover.location.x - frame.minX, y: hover.location.y - frame.minY + 14)
                 }
-                .clipShape(shape)
             }
-            (mode == .original ? ImportArtwork.dropCompression : .dropConversion)
-                .view(tint: Palette.compressionSuccess)
-                // The SVGs carry 10% opacity. Scale that to 8% in dark mode.
-                .opacity(colorScheme == .dark ? 0.8 : 1)
-            ImportModeLabel(mode: mode, outputMode: outputMode, titleSize: 18)
+            VStack(spacing: 72) {
+                ImportModeLabel(mode: mode, outputMode: outputMode, titleSize: 18,
+                                titleFontName: mode == .conversion ? "PingFangSC-Semibold" : "PingFangSC-Medium")
+                (mode == .original ? ImportArtwork.dropCompression : .dropConversion)
+                    .view(tint: Palette.compressionSuccess)
+                    // The SVGs carry 10% opacity. Scale that to 8% in dark mode.
+                    .opacity(colorScheme == .dark ? 0.8 : 1)
+            }
         }
         .frame(width: frame.width, height: frame.height)
+        .clipShape(shape)
         .overlay { shape.strokeBorder(Palette.compressionSuccess.opacity(colorScheme == .dark ? 0.28 : 0.20), lineWidth: 1) }
         .position(x: frame.midX, y: frame.midY)
     }

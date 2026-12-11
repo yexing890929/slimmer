@@ -52,6 +52,9 @@ struct CompressionBatchSummary {
     var conversion = false
     var target: ImageFormat?
     var reprocessing = false
+    var sizeLimit = false
+    var missedLimit = 0
+    var alreadyWithinLimit = 0
     private var converted = 0
     private var inputBytes = 0
     private var resultBytes = 0
@@ -78,8 +81,22 @@ struct CompressionBatchSummary {
         let saved = fileSize(abs(difference))
         let amount = difference > 0 ? "共节省 \(saved)" : (difference < 0 ? "体积增加 \(saved)" : "体积无变化")
 
+        if sizeLimit {
+            let reached = succeeded + alreadyWithinLimit
+            let details = [
+                reached > 0 ? "\(reached) 张达标" : nil,
+                alreadyWithinLimit > 0 ? "其中 \(alreadyWithinLimit) 张已符合上限" : nil,
+                missedLimit > 0 ? "\(missedLimit) 张未达标" : nil,
+                failed > 0 ? "\(failed) 张处理失败" : nil,
+                unfinished > 0 ? "\(unfinished) 张未完成" : nil
+            ].compactMap { $0 } + ignored
+            let title = cancelled ? "处理已取消" : reached == 0 ? "没有图片达标" : "指定大小处理完成"
+            return WorkspaceNotice(tone: cancelled || missedLimit + failed + unsupported > 0 || reached == 0 ? .warning : .success,
+                                   title: title, detail: details.isEmpty ? nil : details.joined(separator: "，") + "。")
+        }
+
         if reprocessing {
-            let tone: WorkspaceNotice.Tone = if cancelled || (succeeded == 0 && failed == 0) {
+            let tone: WorkspaceNotice.Tone = if cancelled || missedLimit > 0 || (succeeded == 0 && failed == 0) {
                 .warning
             } else if succeeded == 0 && minimum == 0 {
                 .failure
@@ -90,13 +107,15 @@ struct CompressionBatchSummary {
             if cancelled {
                 title = "重新处理已取消"
             } else if failed > 0 {
-                title = succeeded + minimum > 0 ? "部分处理成功" : "处理失败"
+                title = succeeded + minimum + alreadyWithinLimit > 0 ? "部分处理成功" : "处理失败"
             } else {
                 title = "重新处理完成"
             }
             let details = [
                 succeeded > 0 ? "\(succeeded) 张图片已更新" : nil,
                 minimum > 0 ? "\(minimum) 张图片体积无变化" : nil,
+                alreadyWithinLimit > 0 ? "\(alreadyWithinLimit) 张图片已符合上限" : nil,
+                missedLimit > 0 ? "\(missedLimit) 张图片未达标" : nil,
                 failed > 0 ? "\(failed) 张图片处理失败" : nil,
                 unfinished > 0 ? "\(unfinished) 张图片未完成" : nil
             ].compactMap { $0 }
@@ -110,7 +129,7 @@ struct CompressionBatchSummary {
             let incomplete = unfinished > 0 ? ["\(unfinished) 张图片未完成"] : []
             let counts = finished + unchanged + incomplete + ignored
             let suffix = succeeded + skipped + minimum + retainedConversions > 0 ? "已完成的结果仍可使用。" : ""
-            return WorkspaceNotice(tone: .warning, title: conversion ? "转换并压缩已取消" : "压缩已取消",
+            return WorkspaceNotice(tone: .warning, title: conversion ? "压缩并转换已取消" : "压缩已取消",
                                      detail: counts.isEmpty ? (conversion ? "已取消本次处理。" : "已取消本次压缩。") : counts.joined(separator: "，") + "。" + suffix)
         }
         if processed == 0 {
@@ -147,7 +166,7 @@ struct CompressionBatchSummary {
                     let label = target.map { " \($0.rawValue)" } ?? "图片"
                     counts.append("另有 \(succeeded - converted) 张\(label)已压缩")
                 }
-                title = difference > 0 ? "转换并压缩完成" : "转换完成"
+                title = difference > 0 ? "压缩并转换完成" : "转换完成"
             } else {
                 counts = ["共压缩 \(succeeded) 张图片"]
                 title = "压缩完成"
@@ -251,7 +270,7 @@ struct WorkspaceFeedbackPresentation: View {
                 .animation(reduceMotion ? nil : .easeOut(duration: progressDuration), value: progress.fraction)
                 .accessibilityHidden(true)
 
-            let operation = progress.reprocessing ? "重新处理" : (progress.conversion ? "转换并压缩" : "压缩")
+            let operation = progress.reprocessing ? "重新处理" : (progress.conversion ? "压缩并转换" : "压缩")
             Text(noticeText(progress.cancelling ? "正在取消…" : "\(operation)中...\(progress.percentage)%"))
                 .foregroundStyle(Palette.primary)
                 .frame(maxWidth: .infinity)

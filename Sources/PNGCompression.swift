@@ -18,7 +18,7 @@ enum PNGCompression {
     static func optimize(_ original: Data, image: CGImage, properties: [CFString: Any], preset: Preset,
                          tools: Bundle, conversionSourceSize: Int? = nil) throws -> (bytes: Data, method: PNGMethod) {
         guard let optimizer = tools.url(forAuxiliaryExecutable: "oxipng") else {
-            throw FileIssue("应用内的 PNG 优化器不可用")
+            throw FileIssue.pngOptimizerUnavailable
         }
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("SlimmerPNG-" + UUID().uuidString)

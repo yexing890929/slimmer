@@ -36,6 +36,8 @@ private enum WorkspaceIcon: String, CaseIterable {
     case arrow = "MenuArrow"
     case checkmark = "MenuCheckmark"
 
+    var size: CGFloat { self == .settings ? 20 : 16 }
+
     private static let images: [WorkspaceIcon: NSImage] = Dictionary(
         uniqueKeysWithValues: allCases.compactMap { icon in
             guard let url = Bundle.main.url(forResource: icon.rawValue, withExtension: "svg", subdirectory: "Interface"),
@@ -52,7 +54,7 @@ private enum WorkspaceIcon: String, CaseIterable {
                     .foregroundStyle(Palette.primary)
             }
         }
-        .frame(width: self == .settings ? 20 : 16, height: self == .settings ? 20 : 16)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }
@@ -158,7 +160,7 @@ struct WorkspaceMenus: View {
     }
 
     private func qualityMenu(shadowOffset: CGFloat) -> some View {
-        menuSurface(shadowOffset: shadowOffset) {
+        WorkspaceMenuSurface(shadowOffset: shadowOffset) {
             ForEach(presets) { preset in
                 ChoiceRow(title: preset.menuTitle, selected: preset == workspace.preset) {
                     workspace.preset = preset
@@ -169,7 +171,7 @@ struct WorkspaceMenus: View {
     }
 
     private var outputMenu: some View {
-        menuSurface(shadowOffset: 2) {
+        WorkspaceMenuSurface(shadowOffset: 2) {
             ForEach(OutputMode.allCases, id: \.self) { mode in
                 ChoiceRow(title: mode.rawValue, selected: mode == workspace.outputMode) {
                     workspace.outputMode = mode
@@ -180,7 +182,7 @@ struct WorkspaceMenus: View {
     }
 
     private var settingsMenu: some View {
-        menuSurface(shadowOffset: 2) {
+        WorkspaceMenuSurface(shadowOffset: 2) {
             sectionRow(.output)
             sectionRow(.quality)
             sectionRow(.appearance)
@@ -222,7 +224,7 @@ struct WorkspaceMenus: View {
     }
 
     private var appearanceMenu: some View {
-        menuSurface(shadowOffset: 2) {
+        WorkspaceMenuSurface(shadowOffset: 2) {
             ForEach(WorkspaceAppearance.allCases, id: \.self) { appearance in
                 ChoiceRow(title: appearance.title, selected: appearance == workspace.appearance) {
                     selectAppearance(appearance)
@@ -273,15 +275,6 @@ struct WorkspaceMenus: View {
         .frame(width: 136, height: 36)
     }
 
-    private func menuSurface<Content: View>(shadowOffset: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(spacing: 0, content: content)
-            .padding(4)
-            .background {
-                RoundedRectangle(cornerRadius: 22).fill(Palette.raisedSurface)
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 12, y: shadowOffset)
-            }
-    }
-
     private func open(_ target: Menu) {
         section = nil
         hover = nil
@@ -296,20 +289,41 @@ struct WorkspaceMenus: View {
     }
 }
 
-private struct ChoiceRow: View {
+struct WorkspaceMenuSurface<Content: View>: View {
+    let shadowOffset: CGFloat
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 0, content: content)
+            .padding(4)
+            .background {
+                RoundedRectangle(cornerRadius: 22).fill(Palette.raisedSurface)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.05), radius: 12, y: shadowOffset)
+            }
+    }
+}
+
+struct ChoiceRow: View {
     let title: String
     let selected: Bool
+    var latin = false
+    var width: CGFloat = 128
+    var checkmarkSpacing: CGFloat? = nil
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.custom("PingFangSC-Regular", size: 14))
-                .foregroundStyle(Palette.primary)
-                .frame(width: 128, height: 36)
+            titleText
                 .overlay(alignment: .leading) {
-                    if selected {
+                    if selected, let checkmarkSpacing {
+                        WorkspaceIcon.checkmark.view.offset(x: -WorkspaceIcon.checkmark.size - checkmarkSpacing)
+                    }
+                }
+                .frame(width: width, height: 36)
+                .overlay(alignment: .leading) {
+                    if selected, checkmarkSpacing == nil {
                         WorkspaceIcon.checkmark.view.padding(.leading, 12)
                     }
                 }
@@ -317,6 +331,12 @@ private struct ChoiceRow: View {
         .buttonStyle(MenuRowStyle(highlighted: hovering))
         .onHover { hovering = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(latin ? .system(size: 14) : .custom("PingFangSC-Regular", size: 14))
+            .foregroundStyle(Palette.primary)
     }
 }
 

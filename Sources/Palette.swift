@@ -15,6 +15,7 @@ enum Palette {
     static let menuHover = adaptive(0xF5F5FA, 0x343641)
     static let resultsRowHover = adaptive(0xFAFAFC, 0x2D2E38)
     static let border = adaptive(0xE8E8F0, 0x3B3D48)
+    static let formatTagBorder = primary.opacity(0.20)
     static let thumbnail = adaptive(0xF5F5FA, 0x202028)
     static let modeArtwork = adaptive(0xF2F2F7, 0x32333E)
     static let progressTrack = adaptive(0xF2F2F7, 0x3B3D48)
