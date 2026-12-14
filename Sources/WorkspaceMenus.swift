@@ -74,6 +74,10 @@ private struct MenuRowStyle: ButtonStyle {
 
 struct WorkspaceMenus: View {
     private enum Menu { case quality, settings }
+    private enum Action: String {
+        case email = "邮件反馈"
+        case about = "关于产品"
+    }
     private enum Section: String {
         case output = "输出模式"
         case quality = "压缩质量"
@@ -86,7 +90,7 @@ struct WorkspaceMenus: View {
     @State private var menu: Menu?
     @State private var section: Section?
     @State private var hover: Section?
-    @State private var hoveringAbout = false
+    @State private var hoveredAction: Action?
     @State private var windowID: ObjectIdentifier?
     private let windowInset: CGFloat = 12
     private let presets: [Preset] = [.compact, .balanced, .quality]
@@ -191,7 +195,8 @@ struct WorkspaceMenus: View {
                 .frame(width: 112, height: 1)
                 .padding(.vertical, 4)
                 .accessibilityHidden(true)
-            aboutRow
+            actionRow(.email, perform: workspace.openFeedback)
+            actionRow(.about, perform: workspace.showAboutProduct)
         }
         .background {
             if let section {
@@ -206,19 +211,21 @@ struct WorkspaceMenus: View {
         }
     }
 
-    private var aboutRow: some View {
+    private func actionRow(_ item: Action, perform action: @escaping () -> Void) -> some View {
         Button {
             close()
-            workspace.showAboutProduct()
+            action()
         } label: {
-            settingsLabel("关于产品", showsArrow: false)
+            settingsLabel(item.rawValue, showsArrow: false)
         }
-        .buttonStyle(MenuRowStyle(highlighted: hoveringAbout))
+        .buttonStyle(MenuRowStyle(highlighted: hoveredAction == item))
         .onHover { inside in
-            hoveringAbout = inside
             if inside {
+                hoveredAction = item
                 hover = nil
                 section = nil
+            } else if hoveredAction == item {
+                hoveredAction = nil
             }
         }
     }
@@ -285,7 +292,7 @@ struct WorkspaceMenus: View {
         menu = nil
         section = nil
         hover = nil
-        hoveringAbout = false
+        hoveredAction = nil
     }
 }
 

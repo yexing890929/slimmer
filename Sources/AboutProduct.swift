@@ -10,16 +10,18 @@ struct AboutProductPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("关于产品")
-                    .font(.custom("PingFangSC-Medium", size: 14))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                WorkspacePanelCloseButton(action: close)
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 5)
-            .frame(height: 44)
+            Text("关于产品")
+                .font(.custom("PingFangSC-Medium", size: 14))
+                .accessibilityAddTraits(.isHeader)
+                .frame(height: 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 12)
+                .overlay(alignment: .topTrailing) {
+                    WorkspacePanelCloseButton(action: close)
+                        .padding(4)
+                }
 
             VStack(spacing: 0) {
                 if let icon = Self.icon {
@@ -41,7 +43,7 @@ struct AboutProductPanel: View {
                     .frame(height: 16)
                     .accessibilityElement(children: .combine)
                 }
-                .padding(.top, 24)
+                .padding(.top, 20)
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(verbatim: "Copyright © 2026").font(.system(size: 11))
@@ -53,7 +55,7 @@ struct AboutProductPanel: View {
             }
             .padding(.top, 12)
             .frame(maxWidth: .infinity)
-            .frame(height: 236, alignment: .top)
+            .frame(height: 232, alignment: .top)
         }
         .foregroundStyle(Palette.primary)
         .frame(width: 400)

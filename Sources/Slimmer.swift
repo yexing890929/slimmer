@@ -125,6 +125,8 @@ final class Workspace: ObservableObject {
     private var pendingImportDrops: [AsyncStream<(Int, URL)>] = []
     @Published var showingReprocess = false
     @Published var showingAboutProduct = false
+    @Published var showingFeedbackFallback = false
+    private var openingFeedback = false
     @Published var preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .balanced {
         didSet { UserDefaults.standard.set(preset.rawValue, forKey: "preset") }
     }
@@ -174,7 +176,9 @@ final class Workspace: ObservableObject {
     var canRecompress: Bool {
         !busy && rows.contains { selection.contains($0.id) && $0.canRecompress }
     }
-    var showsWorkspacePanel: Bool { importChoice != nil || showingReprocess || showingAboutProduct }
+    var showsWorkspacePanel: Bool {
+        importChoice != nil || showingReprocess || showingAboutProduct || showingFeedbackFallback || showingExportReport
+    }
     var canDropOnModeCard: Bool { !busy && importChoice?.isChoosingMode == true }
     var selectedRows: [Row] { rows.filter { selection.contains($0.id) } }
     var canReprocessSelection: Bool { !busy && !selection.isEmpty }
@@ -216,6 +220,16 @@ final class Workspace: ObservableObject {
     func showAboutProduct() {
         guard !busy, !showsWorkspacePanel else { return }
         showingAboutProduct = true
+    }
+
+    func openFeedback() {
+        guard !busy, !showsWorkspacePanel, !openingFeedback else { return }
+        openingFeedback = true
+        Task {
+            defer { openingFeedback = false }
+            if await FeedbackEmail.openDraft() { return }
+            showingFeedbackFallback = true
+        }
     }
 
     func dismissImportChoice() {
@@ -364,9 +378,6 @@ final class Workspace: ObservableObject {
         exportNotice = nil
         compressionFeedback = nil
         activity = "正在压缩"
-        for index in indices where rows[index].exportFailed {
-            rows[index].exportFailed = false
-        }
         task = Task {
             defer { activity = nil; task = nil }
             await process(indices, recompressing: true)
@@ -577,14 +588,16 @@ final class Workspace: ObservableObject {
                 }
                 let publish = { @MainActor [self, applied, writeIssue] in
                     var row = rows[index]
-                    if row.output?.file != result.file { row.exportedURL = nil }
+                    if row.output?.file != result.file {
+                        row.exportedURL = nil
+                        row.exportFailed = false
+                    }
                     row.output = result
                     row.applied = applied
                     row.writeIssue = writeIssue
                     row.stage = stage
                     if writeIssue == nil { row.processingPreset = preset }
                     if reprocessing != nil {
-                        row.exportFailed = false
                         row.importQuality = importQuality
                     }
                     if stage == .ready {
@@ -604,11 +617,9 @@ final class Workspace: ObservableObject {
                 }
             } catch is CancellationError {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
-                if reprocessing != nil {
-                    rows[index] = previous
-                } else {
-                    rows[index].stage = previous.output == nil ? .cancelled : previous.stage
-                }
+                var retained = previous
+                if reprocessing == nil, previous.output == nil { retained.stage = .cancelled }
+                rows[index] = retained
                 summary.unfinished += 1
             } catch {
                 removeCache(for: [candidate], keeping: [previous.output, previous.applied])
@@ -708,7 +719,6 @@ final class Workspace: ObservableObject {
             for index in indices {
                 guard let original = rows[index].applied ?? rows[index].output,
                       original.compressed != nil else { continue }
-                if rows[index].exportFailed { rows[index].exportFailed = false }
                 let row = rows[index]
                 do {
                     if let applied = row.applied {
@@ -729,6 +739,7 @@ final class Workspace: ObservableObject {
                     restored.writeIssue = nil
                     restored.reprocessIssue = nil
                     restored.exportedURL = nil
+                    restored.exportFailed = false
                     rows[index] = restored
                 } catch {
                     rows[index].writeIssue = Row.WriteIssue(operation: .restore, reason: error.localizedDescription)
@@ -917,9 +928,19 @@ struct WorkspaceView: View {
                         Group {
                             if let choice = workspace.importChoice {
                                 ImportChoicePanel(choice: choice, workspace: workspace)
-                            } else if workspace.showingAboutProduct {
-                                AboutProductPanel(close: { workspace.showingAboutProduct = false })
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if workspace.showingFeedbackFallback || workspace.showingAboutProduct || workspace.showingExportReport {
+                                Group {
+                                    if workspace.showingExportReport {
+                                        ExportFailureReport(title: workspace.exportFailureTitle, failures: workspace.exportFailures) {
+                                            workspace.showingExportReport = false
+                                        }
+                                    } else if workspace.showingFeedbackFallback {
+                                        FeedbackFallbackPanel(close: { workspace.showingFeedbackFallback = false })
+                                    } else {
+                                        AboutProductPanel(close: { workspace.showingAboutProduct = false })
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 ReprocessChoicePanel(rows: workspace.selectedRows, defaultPreset: workspace.preset,
                                                      close: { workspace.showingReprocess = false },
@@ -959,11 +980,6 @@ struct WorkspaceView: View {
         .sheet(item: $compared) { row in
             ComparisonView(row: row)
                 .presentationBackground(Palette.canvas)
-        }
-        .sheet(isPresented: $workspace.showingExportReport) {
-            ExportFailureReport(title: workspace.exportFailureTitle, failures: workspace.exportFailures) {
-                workspace.showingExportReport = false
-            }
         }
     }
 
