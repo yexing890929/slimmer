@@ -50,7 +50,7 @@ struct Row: Identifiable {
     var thumbnail: CGImage?
     var writeIssue: Row.WriteIssue?
     var exportedURL: URL?
-    var exportFailed = false
+    var exportFailureReason: String?
     var conversionTarget: ImageFormat? = nil
     var importQuality: ImportQuality? = nil
     var processingPreset: Preset?
@@ -590,7 +590,7 @@ final class Workspace: ObservableObject {
                     var row = rows[index]
                     if row.output?.file != result.file {
                         row.exportedURL = nil
-                        row.exportFailed = false
+                        row.exportFailureReason = nil
                     }
                     row.output = result
                     row.applied = applied
@@ -739,7 +739,7 @@ final class Workspace: ObservableObject {
                     restored.writeIssue = nil
                     restored.reprocessIssue = nil
                     restored.exportedURL = nil
-                    restored.exportFailed = false
+                    restored.exportFailureReason = nil
                     rows[index] = restored
                 } catch {
                     rows[index].writeIssue = Row.WriteIssue(operation: .restore, reason: error.localizedDescription)
@@ -794,11 +794,12 @@ final class Workspace: ObservableObject {
                         try Compression.export(row.input, output: output, to: directory)
                     }
                     rows[index].exportedURL = destination
-                    rows[index].exportFailed = false
+                    rows[index].exportFailureReason = nil
                     succeeded += 1
                 } catch {
-                    rows[index].exportFailed = true
-                    failures.append(ExportFailure(file: row.input.url, reason: exportFailureReason(error)))
+                    let reason = exportFailureReason(error)
+                    rows[index].exportFailureReason = reason
+                    failures.append(ExportFailure(file: row.input.url, reason: reason))
                 }
             }
             exportFailures = failures

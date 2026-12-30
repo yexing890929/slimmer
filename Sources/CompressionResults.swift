@@ -343,6 +343,9 @@ private struct CompressionResultRow: View {
         if let detail = unsupportedFormatDetail { return detail }
         if let issue = row.writeIssue { return issue.reason }
         if case let .failed(message) = row.stage { return message }
+        if let reason = row.exportFailureReason {
+            return reason.hasSuffix("。") ? String(reason.dropLast()) : reason
+        }
         if let output = row.output, let result = output.sizeLimitResult {
             switch result {
             case .alreadyWithin(let limit):
@@ -459,7 +462,7 @@ private struct CompressionResultRow: View {
                     if showsTextStatus {
                         status
                     }
-                    if row.exportFailed {
+                    if row.exportFailureReason != nil {
                         Text("导出失败")
                             .font(.custom("PingFangSC-Regular", size: 14))
                             .foregroundStyle(Palette.failure)
