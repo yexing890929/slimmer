@@ -7,6 +7,9 @@ from ds_store import DSStore
 from mac_alias import Bookmark
 
 
+VOLUME_ICON = Path(__file__).resolve().parents[1] / "Resources" / "Installer" / "VolumeIcon.icns"
+
+
 def package(app, background, output):
     mount = None
 
@@ -39,6 +42,7 @@ try FileHandle.standardOutput.write(contentsOf: bookmark)
             "symlinks": {"Applications": "/Applications"},
             "filesystem": "APFS",
             "background": str(background),
+            "icon": str(VOLUME_ICON),
             "window_rect": ((160, 160), (640, 400)),
             "default_view": "icon-view",
             "show_toolbar": False,

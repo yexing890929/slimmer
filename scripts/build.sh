@@ -28,7 +28,7 @@ compiler_options=()
 if [[ "${SLIMMER_NESTED_SANDBOX:-0}" == 1 ]]; then
   compiler_options+=(-Xfrontend -disable-sandbox)
 fi
-swiftc "${compiler_options[@]}" -O -module-cache-path "$build/module-cache" -target "$(uname -m)-apple-macos14.0" -I "$native/src" -import-objc-header Sources/WebPBridge.h Sources/*.swift "$native/src/.libs/libwebp.a" "$native/sharpyuv/.libs/libsharpyuv.a" "$jpeg/SlimmerJPEG.o" "$jpeg/.libs/libjpeg.a" -o "$app/Contents/MacOS/Slimmer"
+swiftc ${compiler_options[@]+"${compiler_options[@]}"} -O -module-cache-path "$build/module-cache" -target "$(uname -m)-apple-macos14.0" -I "$native/src" -import-objc-header Sources/WebPBridge.h Sources/*.swift "$native/src/.libs/libwebp.a" "$native/sharpyuv/.libs/libsharpyuv.a" "$jpeg/SlimmerJPEG.o" "$jpeg/.libs/libjpeg.a" -o "$app/Contents/MacOS/Slimmer"
 mkdir -p "$app/Contents/Resources"
 # AppIcon.icns and Assets.car are compiled from icon/桌面图标.icon using Xcode's actool.
 cp Resources/AppIcon.icns Resources/Assets.car "$app/Contents/Resources/"
